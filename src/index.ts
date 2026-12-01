@@ -1,0 +1,1207 @@
+import * as cache from '@actions/cache'
+import * as core from '@actions/core'
+import * as exec from '@actions/exec'
+import {context} from '@actions/github'
+import * as tc from '@actions/tool-cache'
+import {createHash, randomUUID} from 'node:crypto'
+import {access, chmod, copyFile, mkdir, readFile, stat} from 'node:fs/promises'
+import {spawn} from 'node:child_process'
+import {constants, existsSync, readFileSync} from 'node:fs'
+import {homedir, tmpdir} from 'node:os'
+import path from 'node:path'
+import {flushed, runStep} from './exit.js'
+import {
+  aliasedInput,
+  type BundleForm,
+  cacheLinksValue,
+  carriedStateCollectionEnv,
+  cacheRevision,
+  canReuseCachedMbx,
+  callingCard,
+  type CallingCardRow,
+  cargoTargetDirectory,
+  effectiveRestoreKeys,
+  generatedKey,
+  generatedRestoreKey,
+  githubCacheGeneration,
+  githubObjectGcDefault,
+  targetShareOutDirDefault,
+  githubApiHeaders,
+  githubTokenValue,
+  isEmptyExport,
+  mbxReleaseToInstall,
+  normalizedVersion,
+  parseBackend,
+  parseGithubCacheMode,
+  parsedMbxVersion,
+  primaryCacheKey,
+  pullRequestRestoreKey,
+  type PullRequestRepositories,
+  remoteExports,
+  remoteStatus,
+  type RemoteStatus,
+  requireGithubCacheRuntime,
+  releaseTarget,
+  rustcIdentityArgs,
+  rustcSysrootArgs,
+  isSameRepositoryPullRequest,
+  savePolicy,
+  supportsDirectoryBundle,
+  targetModeSettings,
+  targetToolDirectory,
+  toolchainSegment,
+  validateCleanTargetBeforeExport,
+  verifiedReleaseAsset,
+  type GithubRelease,
+  type VerifiedReleaseAsset
+} from './lib.js'
+import {
+  compilerPagesDirectory,
+  compilerPagesRestorePrefix,
+  saveCompilerPages,
+  startCompilerWarm,
+  type WarmStart
+} from './compiler-warm.js'
+import {
+  carriedCheckout,
+  describeCarried,
+  describeCarryPlan,
+  finishCarried,
+  placeCarried,
+  planCarried,
+  readCarried,
+  writeCarried,
+  type CarriedRestore,
+  type CarryPlan
+} from './carried.js'
+import {raiseDirtyPageLimits} from './dirty-limits.js'
+import {
+  PLAN_ERROR,
+  describeSelection,
+  fileSha256,
+  findOnPath,
+  prepareSelectiveRestore,
+  recordPlanForSave,
+  restoreLeavingOut,
+  restorePlanIsRecorded,
+  selectiveRestoreApplies,
+  writeRestorePlan,
+  type RestorePlan,
+  type SelectiveRestore
+} from './restore-plan.js'
+import {
+  clearSourceTimesEntry,
+  copyManifestToEntry,
+  describeRecord,
+  describeStamp,
+  directoryHasEntries,
+  prepareSourceTimes,
+  type PreparedSourceTimes,
+  recordSourceTimes,
+  runGit,
+  sourceTimesEntryFile,
+  sourceTimesEntryKey,
+  sourceTimesEntryRestoreKeys,
+  stampSourceTimes
+} from './source-times.js'
+import {
+  archiveMemoryDirectory,
+  defaultArchiveInMemoryDependencies,
+  removeArchiveMemoryDirectory,
+  restoreArchiveInMemory
+} from './archive-in-memory.js'
+import {
+  assertObjectsBundleAbsent,
+  assertIsolatedObjectsActionStore,
+  createObjectsCachePaths,
+  importObjectsBundle,
+  pathsFromObjectsCacheRoot,
+  reportObjectsResourcePhase,
+  saveIsolatedObjectsBundle,
+  withIsolatedObjectsPostCleanup,
+  type ObjectsCachePaths
+} from './objects-cache.js'
+import {
+  dehydrateMbxShimBinaries,
+  hasReusableCargoTarget,
+  hydrateMbxShimBinaries,
+  pruneCargoTargetCache,
+  prepareCarriedIncrementalState,
+  reduceMbxCacheToIncremental,
+  removeRegistryDownloadsSince,
+  snapshotRegistryDownloads,
+  type RegistryDownloads
+} from './target-cache.js'
+
+const POST_STATE = 'mbx-post'
+const CACHE_KEY_STATE = 'mbx-cache-key'
+const CACHE_HIT_STATE = 'mbx-cache-hit'
+const CACHE_ARCHIVE_STATE = 'mbx-cache-archive'
+const CACHE_EXPORT_GROUP_STATE = 'mbx-cache-export-group'
+const CACHE_PATHS_STATE = 'mbx-cache-paths'
+const CACHE_BUNDLE_FORM_STATE = 'mbx-cache-bundle-form'
+const CACHE_ISOLATION_ROOT_STATE = 'mbx-cache-isolation-root'
+const CLEAN_TARGET_BEFORE_EXPORT_STATE = 'mbx-clean-target-before-export'
+const CARGO_WORKSPACE_STATE = 'mbx-cargo-workspace'
+const MBX_STATE = 'mbx-bin'
+const COMPILER_PAGES_DIRECTORY_STATE = 'mbx-compiler-pages-dir'
+const COMPILER_PAGES_PREFIX_STATE = 'mbx-compiler-pages-prefix'
+const COMPILER_PAGES_HASH_STATE = 'mbx-compiler-pages-hash'
+const COMPILER_WARM_RESULT_STATE = 'mbx-compiler-warm-result'
+const TARGET_MBX_CACHE_STATE = 'mbx-target-mbx-cache'
+const SOURCE_TIMES_STATE = 'mbx-source-times'
+/** The saved times whose generated files the main step put back and kept. */
+const CARRIED_STATE = 'mbx-carried-files'
+const SOURCE_TIMES_ENTRY_STATE = 'mbx-source-times-entry'
+const CACHE_ARCHIVE_NAME = 'github-actions-cache-v1.tar'
+// A directory rather than a tar. `actions/cache` archives whatever path it is
+// given, so a tar inside its archive means every byte is written twice on
+// restore: once when it unpacks, and again when `mbx cache import` does.
+const CACHE_BUNDLE_NAME = 'github-actions-cache-v1'
+
+interface MbxInstallation {
+  bin: string
+  version: string
+}
+
+async function leaveCallingCard(note: string, rows: CallingCardRow[]): Promise<void> {
+  try {
+    await core.summary
+      .addDetails(
+        '📦 <strong>Mr Boxington inspected the premises.</strong>',
+        callingCard(note, rows)
+      )
+      .write()
+  } catch (error) {
+    core.debug(`Could not write Mr Boxington's run summary: ${String(error)}`)
+  }
+}
+
+async function capture(command: string, args: string[], cwd?: string): Promise<string> {
+  let output = ''
+  const exitCode = await exec.exec(command, args, {
+    cwd,
+    silent: true,
+    listeners: {stdout: data => (output += data.toString())}
+  })
+  if (exitCode !== 0) throw new Error(`${command} exited with code ${exitCode}`)
+  return output.trim()
+}
+
+async function isDirectory(directory: string): Promise<boolean> {
+  try {
+    return (await stat(directory)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The verbose rustc identity, or null when the toolchain cannot be probed.
+ *
+ * `toolchain` is the empty string unless the caller named one, in which case
+ * that toolchain is asked rather than whichever one `rustc` on `PATH` resolves
+ * to.
+ */
+async function rustcIdentity(toolchain: string): Promise<string | null> {
+  try {
+    return await capture('rustc', rustcIdentityArgs(toolchain))
+  } catch (error) {
+    core.debug(`rustc identity probe failed: ${String(error)}`)
+    return null
+  }
+}
+
+/**
+ * Start the detached reader that pulls the compiler's pages into memory. It
+ * outlives this step, so it is not awaited and its output is discarded.
+ */
+function spawnWarmReader(sysroot: string, directory: string, resultFile: string): void {
+  const reader = path.join(__dirname, 'warm-reader.js')
+  const child = spawn(process.execPath, [reader, sysroot, directory, resultFile], {
+    detached: true,
+    stdio: 'ignore'
+  })
+  child.on('error', error => core.debug(`Compiler warm reader failed to start: ${String(error)}`))
+  child.unref()
+}
+
+async function resolveRelease(
+  requested: string,
+  archiveName: string,
+  githubToken: string
+): Promise<VerifiedReleaseAsset> {
+  const endpoint =
+    requested === 'latest'
+      ? 'https://api.github.com/repos/jdx/mr-boxington/releases/latest'
+      : `https://api.github.com/repos/jdx/mr-boxington/releases/tags/v${encodeURIComponent(requested)}`
+  const response = await fetch(endpoint, {
+    headers: githubApiHeaders(githubToken),
+    redirect: 'error'
+  })
+  if (!response.ok) {
+    throw new Error(`could not resolve mbx ${requested}: GitHub returned ${response.status}`)
+  }
+  return verifiedReleaseAsset((await response.json()) as GithubRelease, requested, archiveName)
+}
+
+async function installMbx(
+  requested: string,
+  githubToken: string
+): Promise<MbxInstallation> {
+  const requestedVersion = normalizedVersion(requested)
+  const target = releaseTarget(process.platform, process.arch)
+  const extension = process.platform === 'win32' ? 'zip' : 'tar.gz'
+  const archiveName = `mbx-${target}.${extension}`
+  const {version, sha256} = await resolveRelease(requestedVersion, archiveName, githubToken)
+  const toolName = `mbx-${sha256}`
+  const found = tc.find(toolName, version)
+  if (found) {
+    core.addPath(found)
+    return {bin: path.join(found, process.platform === 'win32' ? 'mbx.exe' : 'mbx'), version}
+  }
+
+  const base = `https://github.com/jdx/mr-boxington/releases/download/v${version}`
+  const archive = await tc.downloadTool(`${base}/${archiveName}`)
+  const actual = createHash('sha256').update(await readFile(archive)).digest('hex')
+  if (actual !== sha256) throw new Error(`checksum mismatch for ${archiveName}`)
+
+  const extracted =
+    process.platform === 'win32' ? await tc.extractZip(archive) : await tc.extractTar(archive)
+  const extractedBin = path.join(extracted, process.platform === 'win32' ? 'mbx.exe' : 'mbx')
+  if (process.platform !== 'win32') await chmod(extractedBin, 0o755)
+  const rawVersion = await capture(extractedBin, ['--version'])
+  const installedVersion = parsedMbxVersion(rawVersion)
+  if (!installedVersion) throw new Error(`could not parse mbx version from ${JSON.stringify(rawVersion)}`)
+  if (installedVersion !== version) {
+    throw new Error(`mbx archive for ${version} contains version ${installedVersion}`)
+  }
+  const toolDir = await tc.cacheDir(extracted, toolName, installedVersion)
+  core.addPath(toolDir)
+  return {
+    bin: path.join(toolDir, process.platform === 'win32' ? 'mbx.exe' : 'mbx'),
+    version: installedVersion
+  }
+}
+
+async function mbxOnPath(): Promise<MbxInstallation | undefined> {
+  try {
+    const names =
+      process.platform === 'win32'
+        ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').map(extension => `mbx${extension}`)
+        : ['mbx']
+    let bin = ''
+    for (const directory of (process.env.PATH || '').split(path.delimiter)) {
+      for (const name of names) {
+        const candidate = path.resolve(directory, name)
+        try {
+          await access(candidate, constants.X_OK)
+          bin = candidate
+          break
+        } catch {}
+      }
+      if (bin) break
+    }
+    if (!bin) throw new Error('mbx was not found on PATH')
+    const rawVersion = await capture(bin, ['--version'])
+    const version = parsedMbxVersion(rawVersion)
+    if (!version) throw new Error(`could not parse mbx version from ${JSON.stringify(rawVersion)}`)
+    return {bin, version}
+  } catch (error) {
+    core.debug(`mbx PATH probe failed: ${String(error)}`)
+    return undefined
+  }
+}
+
+async function setupMbx(
+  requested: string,
+  githubToken: string,
+  cachedDirectory = ''
+): Promise<MbxInstallation> {
+  const found = requested ? undefined : await mbxOnPath()
+  const release = mbxReleaseToInstall(requested, Boolean(found))
+  if (!release && found) {
+    core.info(`Using mbx ${found.version} from PATH`)
+    return found
+  }
+  if (cachedDirectory && release && release !== 'latest') {
+    const cached = path.join(cachedDirectory, process.platform === 'win32' ? 'mbx.exe' : 'mbx')
+    try {
+      await access(cached, constants.X_OK)
+      const version = parsedMbxVersion(await capture(cached, ['--version']))
+      if (version && canReuseCachedMbx(release, version)) {
+        core.info(`Using mbx ${version} from the restored target cache`)
+        core.addPath(cachedDirectory)
+        return {bin: cached, version}
+      }
+      core.debug(`Ignoring cached mbx ${version ?? 'with an unknown version'}; ${release} was requested`)
+    } catch (error) {
+      core.debug(`Cached mbx probe failed: ${String(error)}`)
+    }
+  }
+  return installMbx(release ?? 'latest', githubToken)
+}
+
+async function stageTargetCacheMbx(
+  installed: MbxInstallation,
+  directory: string
+): Promise<MbxInstallation> {
+  const bin = path.join(directory, process.platform === 'win32' ? 'mbx.exe' : 'mbx')
+  if (path.resolve(installed.bin) !== path.resolve(bin)) {
+    await mkdir(directory, {recursive: true})
+    await copyFile(installed.bin, bin)
+    if (process.platform !== 'win32') await chmod(bin, 0o755)
+  }
+  core.addPath(directory)
+  return {...installed, bin}
+}
+
+/**
+ * Export the remote settings the inputs name, then ask mbx what it resolved.
+ *
+ * Inputs win over the environment, but a setting without an input is left as
+ * an earlier step exported it. mbx's own report decides whether that adds up
+ * to a usable remote, since only mbx knows every place a URL can come from.
+ */
+async function configureRemote(mbx: string): Promise<RemoteStatus> {
+  const variables = remoteExports({
+    url: aliasedInput('remote-url', core.getInput('remote-url'), 'server-url', core.getInput('server-url')),
+    namespace: core.getInput('namespace'),
+    token: core.getInput('token'),
+    tokenFile: core.getInput('token-file'),
+    oidcAudience: core.getInput('oidc-audience'),
+    mode: aliasedInput(
+      'remote-mode',
+      core.getInput('remote-mode'),
+      'server-mode',
+      core.getInput('server-mode')
+    )
+  })
+  if (variables.MBX_REMOTE_TOKEN) core.setSecret(variables.MBX_REMOTE_TOKEN)
+  for (const [name, value] of Object.entries(variables)) core.exportVariable(name, value)
+
+  let report = ''
+  let spawnError = ''
+  try {
+    await exec.exec(mbx, ['doctor', '--json'], {
+      ignoreReturnCode: true,
+      silent: true,
+      listeners: {stdout: data => (report += data.toString())}
+    })
+  } catch (error) {
+    spawnError = String(error)
+  }
+  // A doctor that never started says why in the one warning the unknown state
+  // already produces, rather than in a debug line nobody sees.
+  const status = spawnError
+    ? {state: 'unknown' as const, detail: `mbx doctor could not run: ${spawnError}`}
+    : remoteStatus(report)
+  switch (status.state) {
+    case 'missing':
+      throw new Error(
+        'The remote backend found no remote cache to use. Set the remote-url and namespace ' +
+          'inputs, export MBX_REMOTE_URL and MBX_REMOTE_NAMESPACE in an earlier step, or ' +
+          "configure [remote] in mbx's user config file."
+      )
+    case 'invalid':
+      throw new Error(`mbx rejects the remote cache configuration: ${status.detail}`)
+    case 'unreachable':
+      core.warning(`mbx could not reach the remote cache: ${status.detail}`)
+      break
+    case 'unknown':
+      core.warning(`Could not confirm the remote cache configuration: ${status.detail}`)
+      break
+    case 'ready':
+      core.info(`Remote cache: ${status.detail}`)
+      break
+  }
+  return status
+}
+
+async function main(): Promise<void> {
+  const backend = parseBackend(core.getInput('backend'))
+  const githubCacheMode = parseGithubCacheMode(core.getInput('github-cache-mode'))
+  const isolateObjectsCache = core.getBooleanInput('isolate-objects-cache')
+  const cleanTargetBeforeExport = core.getBooleanInput('clean-target-before-export')
+  validateCleanTargetBeforeExport(cleanTargetBeforeExport, isolateObjectsCache)
+  if (isolateObjectsCache && (backend !== 'github' || githubCacheMode !== 'objects')) {
+    throw new Error('isolate-objects-cache requires backend github and github-cache-mode objects')
+  }
+  // Before anything is downloaded or restored, and before any backend returns
+  // early: mbx's own download and the build's writes benefit too.
+  await raiseDirtyPageLimits({
+    enabled: core.getBooleanInput('raise-dirty-page-limits'),
+    platform: process.platform,
+    env: process.env,
+    readFile: file => readFile(file, 'utf8'),
+    run: (command, args) => exec.exec(command, args, {silent: true, ignoreReturnCode: true}),
+    uid: process.getuid?.(),
+    info: message => core.info(message),
+    debug: message => core.debug(message)
+  })
+  const targetCache = backend === 'github' && githubCacheMode === 'target'
+  if (backend === 'github') requireGithubCacheRuntime()
+  const gcAuto = githubObjectGcDefault(backend, githubCacheMode)
+  if (gcAuto !== undefined) {
+    core.exportVariable('MBX_GC_AUTO', gcAuto)
+    core.info('Disabled automatic mbx cache GC for this GitHub-hosted object-cache job')
+  }
+  const shareOutDir = targetShareOutDirDefault(backend, githubCacheMode)
+  if (shareOutDir !== undefined) core.exportVariable('MBX_SHARE_OUT_DIR', shareOutDir)
+  const githubToken = githubTokenValue(core.getInput('github-token'))
+  if (githubToken) core.setSecret(githubToken)
+  let installed = targetCache ? undefined : await setupMbx(core.getInput('version'), githubToken)
+  const toolDirectory = targetToolDirectory(process.env, homedir())
+  const targetSettings = targetCache
+    ? targetModeSettings(toolDirectory, core.getInput('cache-links'), process.platform, process.env)
+    : undefined
+  if (targetSettings) {
+    for (const [name, value] of targetSettings.exports) core.exportVariable(name, value)
+    if (targetSettings.skipped) {
+      core.info(
+        `Not carrying mbx incremental state in the target cache: ${targetSettings.skipped}`
+      )
+    }
+  } else {
+    const cacheLinks = cacheLinksValue(core.getInput('cache-links'), process.platform)
+    if (cacheLinks !== undefined) core.exportVariable('MBX_CACHE_LINKS', cacheLinks)
+  }
+
+  if (backend === 'local') {
+    if (!installed) throw new Error('mbx setup did not complete')
+    core.info(`Set up mbx ${installed.version}`)
+    core.setOutput('mbx-version', installed.version)
+    core.saveState(POST_STATE, backend)
+    core.saveState(MBX_STATE, installed.bin)
+    core.exportVariable('MBX_REMOTE_URL', '')
+    const cacheDir = await capture(installed.bin, ['cache', 'dir'])
+    await mkdir(cacheDir, {recursive: true})
+    await leaveCallingCard('Everything is being kept on the premises.', [
+      {label: 'mbx', value: installed.version},
+      {label: 'Backend', value: 'local filesystem'},
+      {label: 'Cache', value: cacheDir}
+    ])
+    return
+  }
+
+  if (backend === 'remote') {
+    if (!installed) throw new Error('mbx setup did not complete')
+    core.info(`Set up mbx ${installed.version}`)
+    core.setOutput('mbx-version', installed.version)
+    core.saveState(POST_STATE, backend)
+    core.saveState(MBX_STATE, installed.bin)
+    const remote = await configureRemote(installed.bin)
+    await leaveCallingCard('I have made the necessary arrangements.', [
+      {label: 'mbx', value: installed.version},
+      {label: 'Backend', value: 'remote cache'},
+      {label: 'Remote', value: remote.detail},
+      ...(remote.policy ? [{label: 'Mode', value: remote.policy}] : [])
+    ])
+    return
+  }
+
+  let cacheArchive = ''
+  let bundleForm: BundleForm = 'tar'
+  let isolatedObjectsPaths: ObjectsCachePaths | undefined
+  if (githubCacheMode === 'objects') {
+    if (!installed) throw new Error('mbx setup did not complete')
+    bundleForm = supportsDirectoryBundle(installed.version) ? 'directory' : 'tar'
+    if (isolateObjectsCache) {
+      const runnerTemp = process.env.RUNNER_TEMP
+      if (!runnerTemp) throw new Error('RUNNER_TEMP is required by isolate-objects-cache')
+      isolatedObjectsPaths = await createObjectsCachePaths(runnerTemp, bundleForm)
+      core.exportVariable('MBX_CACHE_DIR', isolatedObjectsPaths.store)
+      const isolatedActionStore = path.join(isolatedObjectsPaths.store, 'actions')
+      const resolvedActionStore = await capture(installed.bin, ['cache', 'dir'])
+      assertIsolatedObjectsActionStore(isolatedObjectsPaths, resolvedActionStore)
+      await mkdir(isolatedActionStore, {recursive: true})
+      cacheArchive = isolatedObjectsPaths.bundle
+    } else {
+      const cacheDir = await capture(installed.bin, ['cache', 'dir'])
+      await mkdir(cacheDir, {recursive: true})
+      cacheArchive = path.join(
+        cacheDir,
+        bundleForm === 'directory' ? CACHE_BUNDLE_NAME : CACHE_ARCHIVE_NAME
+      )
+    }
+  }
+  const exportGroup =
+    githubCacheMode === 'objects'
+      ? `github-actions-${context.runId}-${context.runAttempt}-${randomUUID()}`
+      : ''
+  if (exportGroup) core.exportVariable('MBX_CACHE_EXPORT_GROUP', exportGroup)
+  if (githubCacheMode === 'target') {
+    core.exportVariable('MBX_REMOTE_URL', '')
+    core.exportVariable('MBX_TARGET_VIEWS', '0')
+  }
+  const generation = githubCacheGeneration(
+    core.getInput('cache-generation'),
+    githubCacheMode,
+    bundleForm
+  )
+  const requestedToolchain = core.getInput('toolchain')
+  const toolchain = toolchainSegment(await rustcIdentity(requestedToolchain))
+  if (toolchain === 'norust') {
+    // A named toolchain that will not answer is a louder failure than no Rust
+    // at all: the caller has said which compiler the build uses, and keying the
+    // store as if it had none puts it back in the shared bucket the input was
+    // reached for to escape.
+    if (requestedToolchain) {
+      core.warning(
+        `Could not ask the ${requestedToolchain} toolchain for its identity; the generated ` +
+          'cache key carries none. Install that toolchain before this action.'
+      )
+    } else {
+      core.info(
+        'No rustc found on PATH; the generated cache key carries no toolchain identity. ' +
+          'Install the Rust toolchain before this action so a toolchain update starts a fresh cache.'
+      )
+    }
+  }
+  // Linux only, GitHub backend, and only where mbx's cache directory is known.
+  // Started here and awaited after the main restore, which it runs beside.
+  const warmDirectory =
+    process.platform === 'linux' &&
+    toolchain !== 'norust' &&
+    core.getBooleanInput('compiler-warm')
+      ? compilerPagesDirectory(process.env, Boolean(isolatedObjectsPaths))
+      : undefined
+  const warmPrefix = compilerPagesRestorePrefix(process.platform, process.arch, toolchain)
+  const warmResult = path.join(process.env.RUNNER_TEMP || homedir(), 'mbx-compiler-warm.json')
+  const warm: Promise<WarmStart> | undefined = warmDirectory
+    ? startCompilerWarm({
+        directory: warmDirectory,
+        prefix: warmPrefix,
+        sysroot: () => capture('rustc', rustcSysrootArgs(requestedToolchain)),
+        restore: (paths, key, keys) => cache.restoreCache(paths, key, keys),
+        spawnReader: (sysroot, directory) => spawnWarmReader(sysroot, directory, warmResult),
+        debug: message => core.debug(message)
+      })
+    : undefined
+  const defaultBranch = (context.payload.repository as {default_branch?: string} | undefined)
+    ?.default_branch
+  const {save, reason: saveReason} = savePolicy(
+    {
+      eventName: context.eventName,
+      ref: context.ref,
+      defaultBranch,
+      refProtected: process.env.GITHUB_REF_PROTECTED === 'true',
+      cacheMode: process.env.ACTIONS_CACHE_MODE,
+      sameRepository: isSameRepositoryPullRequest(
+        context.payload.pull_request as PullRequestRepositories | undefined
+      )
+    },
+    {
+      workflowDispatch: core.getBooleanInput('save-on-workflow-dispatch'),
+      pullRequest: core.getBooleanInput('save-on-pull-request'),
+      protectedBranch: core.getBooleanInput('save-on-protected-branch')
+    }
+  )
+  const baseSha = context.payload.pull_request?.base.sha ?? context.sha
+  const sha = cacheRevision(context.eventName, baseSha, save, context.runId, context.runAttempt)
+  const primaryKey = primaryCacheKey(
+    core.getInput('cache-key'),
+    core.getInput('cache-key-suffix'),
+    generatedKey(process.platform, process.arch, generation, toolchain, sha)
+  )
+  const explicitRestoreKeys = core.getMultilineInput('restore-keys').filter(Boolean)
+  const generatedRestoreKeys: string[] = []
+  if (explicitRestoreKeys.length === 0) {
+    if (save && context.eventName === 'pull_request') {
+      generatedRestoreKeys.push(
+        pullRequestRestoreKey(process.platform, process.arch, generation, toolchain, baseSha)
+      )
+    }
+    generatedRestoreKeys.push(
+      generatedRestoreKey(process.platform, process.arch, generation, toolchain)
+    )
+  }
+  const restoreKeys = effectiveRestoreKeys(explicitRestoreKeys, generatedRestoreKeys)
+  const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
+  const targetDirectory = cargoTargetDirectory(core.getInput('working-directory'))
+  const cargoWorkspace = path.dirname(targetDirectory)
+  if (targetCache && !(await isDirectory(cargoWorkspace))) {
+    throw new Error(`working-directory ${JSON.stringify(cargoWorkspace)} is not a directory`)
+  }
+  const targetPaths = [
+    targetDirectory,
+    path.join(cargoHome, 'registry'),
+    path.join(cargoHome, 'git'),
+    toolDirectory
+  ]
+  const cachePaths = githubCacheMode === 'target' ? targetPaths : [cacheArchive]
+  if (isolatedObjectsPaths) {
+    core.saveState(CACHE_ISOLATION_ROOT_STATE, isolatedObjectsPaths.root)
+    await reportObjectsResourcePhase(
+      isolatedObjectsPaths,
+      'before-restore-import',
+      targetDirectory,
+      message => core.info(message)
+    )
+  }
+  // Saved source times describe the restored tree, not one that was already here.
+  const targetHadEntries = githubCacheMode === 'target' && directoryHasEntries(targetDirectory)
+  // The saved times have a small entry of their own, restored first: with it
+  // the times are set and the checkout read while the disk is idle. Extracting
+  // the large entry keeps the disk busy for a while afterwards.
+  let preparedSourceTimes: PreparedSourceTimes | undefined
+  let sourceTimesEntry: string | undefined
+  let carried: CarriedRestore | undefined
+  if (githubCacheMode === 'target') {
+    const enabled = core.getBooleanInput('restore-source-times')
+    const entryDirectory = sourceTimesEntryDirectory()
+    let savedTimesRestoreMs = 0
+    if (enabled && !targetHadEntries) {
+      const started = Date.now()
+      try {
+        clearSourceTimesEntry(entryDirectory)
+        sourceTimesEntry = await cache.restoreCache(
+          [entryDirectory],
+          sourceTimesEntryKey(primaryKey),
+          sourceTimesEntryRestoreKeys(restoreKeys)
+        )
+      } catch (error) {
+        core.debug(`Could not restore the saved source times ahead of the cache: ${error}`)
+      }
+      savedTimesRestoreMs = Date.now() - started
+    }
+    // Files a build script generated beside its sources go back before the
+    // checkout is read, so the directories are read as they will be built.
+    if (sourceTimesEntry && core.getBooleanInput('restore-generated-files')) {
+      carried = placeCarried({
+        entryDirectory,
+        cargoWorkspace,
+        savedTimes: fileSha256(sourceTimesEntryFile(entryDirectory)),
+        git: runGit
+      })
+    }
+    preparedSourceTimes = prepareSourceTimes({
+      enabled,
+      cargoWorkspace,
+      targetHadEntries,
+      savedTimesFile: sourceTimesEntryFile(entryDirectory),
+      savedTimesRestoreMs
+    })
+  }
+  // A job that only restores leaves out what its build will write again, and
+  // the incremental state of crates that build will not compile.
+  let selective: SelectiveRestore | undefined
+  if (
+    selectiveRestoreApplies({
+      cacheMode: githubCacheMode,
+      save,
+      platform: process.platform,
+      enabled: core.getBooleanInput('selective-restore'),
+      sourceTimes: core.getBooleanInput('restore-source-times')
+    })
+  ) {
+    const prepared = prepareSelectiveRestore({
+      entryDirectory: sourceTimesEntryDirectory(),
+      prepared: preparedSourceTimes,
+      workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
+      targetDirectory,
+      mbxCache: targetSettings?.cacheDirectory,
+      tempDirectory: process.env.RUNNER_TEMP || tmpdir(),
+      realTar: findOnPath('tar', process.env.PATH),
+      carried: carried
+        ? {savedTimes: carried.records.savedTimes, ...carriedCheckout(carried)}
+        : undefined
+    })
+    if (typeof prepared === 'string') {
+      const message = `Selective restore: restoring everything because ${prepared}`
+      // An error is worth a warning; a cache with nothing to leave out is not.
+      if (prepared.startsWith(PLAN_ERROR)) core.warning(message)
+      else core.info(message)
+    } else {
+      selective = prepared
+      core.info(describeSelection(prepared.selection))
+    }
+  }
+  // The warm's restore runs beside this one and may put its archive in the
+  // memory directory too, so the directory goes only after the warm is in.
+  const archiveDeps = defaultArchiveInMemoryDependencies(
+    message => core.info(message),
+    message => core.debug(message)
+  )
+  const memoryDirectory = await archiveMemoryDirectory(archiveDeps)
+  const restoreEntry = (): Promise<string | undefined> =>
+    restoreArchiveInMemory(
+      memoryDirectory,
+      () => cache.restoreCache(cachePaths, primaryKey, restoreKeys),
+      archiveDeps
+    )
+  let restoredKey: string | undefined
+  try {
+    if (selective) {
+      restoredKey = await restoreLeavingOut({
+        selective,
+        workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
+        targetDirectory,
+        env: process.env,
+        restore: restoreEntry,
+        info: message => core.info(message),
+        warn: message => core.warning(message)
+      })
+    } else {
+      restoredKey = await restoreEntry()
+    }
+    if (warm && warmDirectory) {
+      const started = await warm
+      core.saveState(COMPILER_PAGES_DIRECTORY_STATE, warmDirectory)
+      core.saveState(COMPILER_PAGES_PREFIX_STATE, warmPrefix)
+      core.saveState(COMPILER_PAGES_HASH_STATE, started.restoredHash)
+      core.saveState(COMPILER_WARM_RESULT_STATE, warmResult)
+      if (started.bytes > 0) {
+        core.info(`Started warming the Rust toolchain (${Math.round(started.bytes / 1048576)} MiB)`)
+      }
+    }
+  } finally {
+    if (memoryDirectory) {
+      if (warm) await warm.catch(() => undefined)
+      await removeArchiveMemoryDirectory(memoryDirectory, archiveDeps)
+    }
+  }
+  // Only now: the toolchain's restore ran beside the cache's and may have
+  // looked `tar` up while the wrapper was first on PATH.
+  selective?.wrapper.remove()
+  if (targetCache) {
+    installed = await stageTargetCacheMbx(
+      await setupMbx(core.getInput('version'), githubToken, toolDirectory),
+      toolDirectory
+    )
+  }
+  if (!installed) throw new Error('mbx setup did not complete')
+  core.info(`Set up mbx ${installed.version}`)
+  core.setOutput('mbx-version', installed.version)
+  core.saveState(POST_STATE, backend)
+  core.saveState(MBX_STATE, installed.bin)
+  if (restoredKey && githubCacheMode === 'objects') {
+    if (isolatedObjectsPaths) {
+      await importObjectsBundle(isolatedObjectsPaths, async bundlePath => {
+        await reportObjectsResourcePhase(
+          isolatedObjectsPaths!,
+          'before-cache-import',
+          targetDirectory,
+          message => core.info(message)
+        )
+        await exec.exec(installed!.bin, ['cache', 'import', bundlePath])
+      })
+    } else {
+      await exec.exec(installed.bin, ['cache', 'import', cacheArchive])
+    }
+  } else if (isolatedObjectsPaths) {
+    await assertObjectsBundleAbsent(isolatedObjectsPaths)
+  } else if (restoredKey && githubCacheMode === 'target') {
+    const hydrated = await hydrateMbxShimBinaries(targetDirectory, installed.bin)
+    if (hydrated > 0) core.info(`Restored ${hydrated} mbx build-script shim binaries`)
+  }
+  if (githubCacheMode === 'target') {
+    const stateFile = path.join(
+      process.env.RUNNER_TEMP || homedir(),
+      `mbx-source-times-${randomUUID()}.json`
+    )
+    core.saveState(SOURCE_TIMES_STATE, stateFile)
+    const stampResult = stampSourceTimes({
+      enabled: core.getBooleanInput('restore-source-times'),
+      cargoWorkspace,
+      targetDirectory,
+      stateFile,
+      targetHadEntries,
+      prepared: preparedSourceTimes,
+      info: message => core.info(message),
+      warn: message => core.warning(message)
+    })
+    const stamped = describeStamp(stampResult)
+    if (stamped) core.info(stamped)
+    if (carried) {
+      // After the times are set: a directory a script wrote into has no saved
+      // time and was just given a new one.
+      const finished = finishCarried(
+        carried,
+        stampResult.status === 'stamped'
+          ? {savedTimes: stampResult.savedTimes, stamp: stampResult.stamp}
+          : {}
+      )
+      const described = describeCarried(carried, finished)
+      if (described) core.info(described)
+      if (finished.applied) core.saveState(CARRIED_STATE, carried.records.savedTimes)
+    }
+    // A job that restores its exact key saves nothing, so a cache whose saved
+    // times have no entry of their own would never get one. The post step adds it.
+    if (
+      stampResult.status === 'stamped' &&
+      stampResult.savedTimes &&
+      restoredKey === primaryKey &&
+      sourceTimesEntry !== sourceTimesEntryKey(primaryKey)
+    ) {
+      core.saveState(SOURCE_TIMES_ENTRY_STATE, stampResult.savedTimes)
+    }
+  }
+  const hit = restoredKey === primaryKey
+  core.setOutput('cache-hit', hit ? 'true' : 'false')
+  core.setOutput('cache-primary-key', primaryKey)
+  core.info(restoredKey ? `Restored mbx cache from ${restoredKey}` : 'No mbx cache found')
+
+  core.saveState(CACHE_ARCHIVE_STATE, cacheArchive)
+  core.saveState(CACHE_BUNDLE_FORM_STATE, bundleForm)
+  if (isolatedObjectsPaths) core.saveState(CACHE_ISOLATION_ROOT_STATE, isolatedObjectsPaths.root)
+  core.saveState(CACHE_EXPORT_GROUP_STATE, exportGroup)
+  core.saveState(CACHE_PATHS_STATE, JSON.stringify(cachePaths))
+  core.saveState(CARGO_WORKSPACE_STATE, cargoWorkspace)
+  core.saveState(TARGET_MBX_CACHE_STATE, targetSettings?.cacheDirectory ?? '')
+  core.saveState(CACHE_KEY_STATE, primaryKey)
+  core.saveState(CACHE_HIT_STATE, hit ? 'true' : 'false')
+  core.saveState(CLEAN_TARGET_BEFORE_EXPORT_STATE, cleanTargetBeforeExport ? 'true' : 'false')
+  core.saveState(
+    POST_STATE,
+    save ? 'github-save' : 'github-restore-only'
+  )
+  core.setOutput('cache-save-eligible', save ? 'true' : 'false')
+  core.setOutput('cache-save-reason', saveReason)
+  core.info(
+    save
+      ? `Will save the mbx cache after a successful job (${saveReason})`
+      : `Restore only (${saveReason})`
+  )
+  const cacheResult = hit ? 'exact hit' : restoredKey ? 'warm start' : 'miss'
+  const note = hit
+    ? 'Just as I left it.'
+    : restoredKey
+      ? 'Not precisely what I ordered, but quite serviceable.'
+      : 'The cupboard was bare. How stimulating.'
+  await leaveCallingCard(note, [
+    {label: 'mbx', value: installed.version},
+    {label: 'Backend', value: 'GitHub Actions cache'},
+    {
+      label: 'Payload',
+      value:
+        githubCacheMode === 'target'
+          ? 'Cargo target tree'
+          : bundleForm === 'directory'
+            ? 'mbx objects (directory)'
+            : 'mbx objects (tar)'
+    },
+    {label: 'Cache', value: cacheResult},
+    {
+      label: 'Policy',
+      value: save
+        ? `save after a successful job (${saveReason})`
+        : `restore only (${saveReason})`
+    }
+  ])
+}
+
+/** Prints what the reader did, in every job that started one. */
+function reportWarm(): void {
+  try {
+    const resultFile = core.getState(COMPILER_WARM_RESULT_STATE)
+    if (resultFile && existsSync(resultFile)) {
+      core.info(`Compiler warm: ${readFileSync(resultFile, 'utf8').trim()}`)
+    }
+  } catch {}
+}
+
+async function saveWarmMap(): Promise<void> {
+  const directory = core.getState(COMPILER_PAGES_DIRECTORY_STATE)
+  if (!directory) return
+  await saveCompilerPages({
+    directory,
+    prefix: core.getState(COMPILER_PAGES_PREFIX_STATE),
+    restoredHash: core.getState(COMPILER_PAGES_HASH_STATE),
+    saveAllowed: true,
+    save: (paths, key) => cache.saveCache(paths, key),
+    info: message => core.info(message),
+    warn: message => core.warning(message)
+  })
+}
+
+/**
+ * Run `cargo metadata` and then remove the crates it downloaded and unpacked.
+ * It fetches every package in the lockfile for every platform, and those are
+ * not the build's to carry. A failure to tidy up only costs entry size, so it
+ * warns rather than hiding the metadata result or error.
+ */
+async function withoutMetadataDownloads(
+  cargoHome: string,
+  run: () => Promise<string>
+): Promise<string> {
+  let before: RegistryDownloads | undefined
+  try {
+    before = await snapshotRegistryDownloads(cargoHome)
+  } catch (error) {
+    core.warning(`Could not list the crates in ${cargoHome} before cargo metadata: ${String(error)}`)
+  }
+  try {
+    return await run()
+  } finally {
+    if (before) {
+      try {
+        const removed = await removeRegistryDownloadsSince(cargoHome, before)
+        if (removed > 0) {
+          core.info(
+            `Removed ${removed} ${removed === 1 ? 'crate' : 'crates'} that cargo metadata downloaded and the build did not use`
+          )
+        }
+      } catch (error) {
+        core.warning(`Could not remove the crates cargo metadata downloaded: ${String(error)}`)
+      }
+    }
+  }
+}
+
+async function post(): Promise<void> {
+  const postState = core.getState(POST_STATE)
+  // A job that only restores saves no map, and still says what its read did.
+  reportWarm()
+  const isolationRoot = core.getState(CACHE_ISOLATION_ROOT_STATE)
+  if (isolationRoot && (postState === 'github-save' || postState === 'github-restore-only')) {
+    const savedForm = core.getState(CACHE_BUNDLE_FORM_STATE)
+    if (savedForm !== 'directory' && savedForm !== 'tar') {
+      throw new Error('isolated objects cache has an invalid bundle form in action state')
+    }
+    const form: BundleForm = savedForm
+    const runnerTemp = process.env.RUNNER_TEMP
+    if (!runnerTemp) throw new Error('RUNNER_TEMP is required by isolate-objects-cache post step')
+    const isolatedPaths = await pathsFromObjectsCacheRoot(runnerTemp, isolationRoot, form)
+    const result = await withIsolatedObjectsPostCleanup(
+      isolatedPaths,
+      async () => {
+        if (core.getState(CACHE_ARCHIVE_STATE) !== isolatedPaths.bundle) {
+          throw new Error('isolated objects cache bundle path does not match action state')
+        }
+        const primaryKey = core.getState(CACHE_KEY_STATE)
+        if (!primaryKey) throw new Error('isolated objects cache is missing its primary key')
+        const cargoWorkspace = core.getState(CARGO_WORKSPACE_STATE) || process.cwd()
+        const targetDirectory = path.join(cargoWorkspace, 'target')
+        return saveIsolatedObjectsBundle({
+          paths: isolatedPaths,
+          primaryKey,
+          saveEligible: postState === 'github-save',
+          exactHit: core.getState(CACHE_HIT_STATE) === 'true',
+          cargoTarget: targetDirectory,
+          prepareExport:
+            core.getState(CLEAN_TARGET_BEFORE_EXPORT_STATE) === 'true'
+              ? async () => {
+                  const mbx = core.getState(MBX_STATE)
+                  if (!mbx) throw new Error('isolated objects cache is missing its mbx executable')
+                  core.info(`Removing the managed Cargo target at ${cargoWorkspace} before object export`)
+                  const exitCode = await exec.exec(mbx, ['clean'], {cwd: cargoWorkspace})
+                  if (exitCode !== 0) throw new Error(`mbx clean exited with code ${exitCode}`)
+                }
+              : undefined,
+          exportBundle: async bundlePath => {
+            const mbx = core.getState(MBX_STATE)
+            if (!mbx) throw new Error('isolated objects cache is missing its mbx executable')
+            const resolvedActionStore = await capture(mbx, ['cache', 'dir'])
+            assertIsolatedObjectsActionStore(isolatedPaths, resolvedActionStore)
+            const group = core.getState(CACHE_EXPORT_GROUP_STATE)
+            if (!group) throw new Error('isolated objects cache is missing its export group')
+            const exportArgs =
+              form === 'directory'
+                ? ['cache', 'export', '--group', group, '--format', 'directory', bundlePath]
+                : ['cache', 'export', '--group', group, bundlePath]
+            let output = ''
+            const exitCode = await exec.exec(mbx, exportArgs, {
+              ignoreReturnCode: true,
+              listeners: {
+                stdout: data => (output += data.toString()),
+                stderr: data => (output += data.toString())
+              }
+            })
+            return {exitCode, output}
+          },
+          isEmptyExport,
+          saveCache: (paths, key) => cache.saveCache(paths, key),
+          emit: message => core.info(message),
+          warn: message => core.warning(message)
+        })
+      },
+      message => core.warning(message)
+    )
+    if (result === 'exact-hit') {
+      core.info(`Exact cache ${core.getState(CACHE_KEY_STATE)} already exists; not saving it again`)
+    }
+    return
+  }
+  if (postState !== 'github-save') return
+  // Before anything below prunes the cache directory the map lives in.
+  await saveWarmMap()
+  const primaryKey = core.getState(CACHE_KEY_STATE)
+  if (core.getState(CACHE_HIT_STATE) === 'true') {
+    core.info(`Exact cache ${primaryKey} already exists; not saving it again`)
+    const savedTimes = core.getState(SOURCE_TIMES_ENTRY_STATE)
+    if (savedTimes) {
+      // This cache had lost the small entry with its saved times, and with it
+      // its restore plan. The times are saved again, since the manifest the
+      // cache restored still says what they are. A plan is not: it lists what
+      // the saved tree holds, and this job has built on that tree since, so a
+      // plan read from it now would describe a tree the cache does not hold.
+      // Jobs restoring this cache restore all of it.
+      const cargoWorkspace = core.getState(CARGO_WORKSPACE_STATE) || process.cwd()
+      await saveSourceTimesEntry(path.join(cargoWorkspace, 'target'), primaryKey, savedTimes)
+    }
+    return
+  }
+  const mbx = core.getState(MBX_STATE)
+  const archive = core.getState(CACHE_ARCHIVE_STATE)
+  const group = core.getState(CACHE_EXPORT_GROUP_STATE)
+  const paths = JSON.parse(core.getState(CACHE_PATHS_STATE)) as string[]
+  if (!group) {
+    const cargoWorkspace = core.getState(CARGO_WORKSPACE_STATE) || process.cwd()
+    const targetDirectory = path.join(cargoWorkspace, 'target')
+    if (!(await hasReusableCargoTarget(targetDirectory))) {
+      core.info('No reusable Cargo target state was produced; not saving a registry-only cache')
+      return
+    }
+    const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
+    const metadata = await withoutMetadataDownloads(cargoHome, () =>
+      capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
+    )
+    await pruneCargoTargetCache(targetDirectory, cargoHome, metadata)
+    const dehydrated = await dehydrateMbxShimBinaries(targetDirectory)
+    if (dehydrated > 0) core.info(`Omitted ${dehydrated} mbx build-script shim binaries`)
+    const mbxCache = core.getState(TARGET_MBX_CACHE_STATE)
+    if (mbxCache) {
+      const toolDirectory = targetToolDirectory(process.env, homedir())
+      await prepareCarriedIncrementalState({
+        reduce: () => reduceMbxCacheToIncremental(mbxCache, toolDirectory),
+        collect: async () => {
+          if (!mbx) throw new Error('the action recorded no mbx executable')
+          const env = carriedStateCollectionEnv(process.env, mbxCache)
+          return exec.exec(mbx, ['gc'], {cwd: cargoWorkspace, env, ignoreReturnCode: true})
+        },
+        warn: message => core.warning(message)
+      })
+      core.info(`Kept only mbx incremental state from ${mbxCache}`)
+    }
+    // After pruning, which removes every file at the target root, including a
+    // manifest restored with the cache.
+    // What the main step put back and kept, which may be carried again.
+    const carriedBefore = readCarried(sourceTimesEntryDirectory())
+    const carriedState = core.getState(CARRIED_STATE)
+    let carryPlan: CarryPlan | undefined
+    const recordResult = recordSourceTimes({
+      enabled: core.getBooleanInput('restore-source-times'),
+      cargoWorkspace,
+      targetDirectory,
+      stateFile: core.getState(SOURCE_TIMES_STATE),
+      ignoredDirectories: [process.env.CARGO_HOME || path.join(homedir(), '.cargo')],
+      carry: core.getBooleanInput('restore-generated-files')
+        ? context => {
+            carryPlan = planCarried({
+              ...context,
+              restored:
+                carriedState && carriedBefore?.savedTimes === carriedState ? carriedBefore : undefined
+            })
+            return carryPlan.covered
+          }
+        : undefined,
+      info: message => core.info(message),
+      warn: message => core.warning(message)
+    })
+    if (recordResult.status !== 'recorded') carryPlan = undefined
+    const recorded = describeRecord(recordResult)
+    if (recorded) core.info(recorded)
+    const carrying = describeCarryPlan(carryPlan)
+    if (carrying) core.info(carrying)
+    // What a job that only restores this tree can leave out, read from the
+    // tree as it is saved.
+    const plan =
+      recordResult.status === 'recorded' &&
+      restorePlanIsRecorded({
+        platform: process.platform,
+        enabled: core.getBooleanInput('selective-restore')
+      })
+        ? recordPlanForSave({
+            cargoWorkspace,
+            targetDirectory,
+            mbxCache: mbxCache || undefined,
+            ignoredDirectories: [process.env.CARGO_HOME || path.join(homedir(), '.cargo')]
+          })
+        : undefined
+    const cacheId = await cache.saveCache(paths, primaryKey)
+    core.info(`Saved mbx target cache ${primaryKey} (ID ${cacheId})`)
+    // Not when another job's entry took the key: these times are not its times.
+    if (recordResult.status === 'recorded' && cacheId !== -1) {
+      await saveSourceTimesEntry(targetDirectory, primaryKey, undefined, plan, carryPlan)
+    }
+    return
+  }
+  const bundleForm = (core.getState(CACHE_BUNDLE_FORM_STATE) || 'tar') as BundleForm
+  const exportArgs =
+    bundleForm === 'directory'
+      ? ['cache', 'export', '--group', group, '--format', 'directory', archive]
+      : ['cache', 'export', '--group', group, archive]
+  let output = ''
+  const exportExitCode = await exec.exec(mbx, exportArgs, {
+    ignoreReturnCode: true,
+    listeners: {
+      stdout: data => (output += data.toString()),
+      stderr: data => (output += data.toString())
+    }
+  })
+  if (exportExitCode !== 0) {
+    if (isEmptyExport(output)) {
+      core.info('No completed mbx build was recorded; not saving an empty cache')
+      return
+    }
+    throw new Error(`mbx cache export exited with code ${exportExitCode}`)
+  }
+  const cacheId = await cache.saveCache([archive], primaryKey)
+  core.info(`Saved mbx cache ${primaryKey} (ID ${cacheId})`)
+}
+
+/**
+ * Saves a copy of the saved times as a small entry of its own, which the next
+ * job restores before the large one to set times while its disk is idle.
+ * Losing it only makes that job slower. With `expected`, only a manifest with
+ * that SHA-256 is saved: the one the cache restored.
+ */
+async function saveSourceTimesEntry(
+  targetDirectory: string,
+  key: string,
+  expected?: string,
+  plan?: RestorePlan,
+  carry?: CarryPlan
+): Promise<void> {
+  const started = Date.now()
+  try {
+    const entryDirectory = sourceTimesEntryDirectory()
+    if (!copyManifestToEntry(targetDirectory, entryDirectory, expected)) return
+    if (plan) writeRestorePlan(entryDirectory, plan)
+    // Also when nothing is carried: an entry restored by this job may hold
+    // another save's files, which must not go out under these times.
+    writeCarried(
+      entryDirectory,
+      carry ?? {root: '', files: new Map(), dirs: new Map(), covered: new Set()},
+      fileSha256(sourceTimesEntryFile(entryDirectory)) ?? ''
+    )
+    const cacheId = await cache.saveCache([entryDirectory], sourceTimesEntryKey(key))
+    if (cacheId !== -1) {
+      core.info(
+        `Saved the source times as an entry of their own in ` +
+          `${((Date.now() - started) / 1000).toFixed(2)} s`
+      )
+    }
+  } catch (error) {
+    core.info(`Did not save the source times as an entry of their own: ${error}`)
+  }
+}
+
+/** Where the saved times' own cache entry is restored to and saved from. */
+function sourceTimesEntryDirectory(): string {
+  return path.join(
+    process.env.RUNNER_TEMP || path.join(homedir(), '.cache'),
+    'mbx-saved-source-times'
+  )
+}
+
+const isPost = Boolean(core.getState(POST_STATE))
+void runStep(isPost ? post : main, {
+  setFailed: core.setFailed,
+  flush: async () => {
+    await Promise.all([flushed(process.stdout), flushed(process.stderr)])
+  },
+  // No argument: keep the failure code `core.setFailed` may have set.
+  exit: () => process.exit()
+})

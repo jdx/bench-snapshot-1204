@@ -1,0 +1,114 @@
+name: mr boxington
+description: Set up mbx with local storage, GitHub Actions cache, or a remote cache server or bucket
+author: jdx
+
+branding:
+  icon: archive
+  color: orange
+
+inputs:
+  backend:
+    description: Cache backend, either "local", "github", or "remote" ("server" is an alias for "remote")
+    default: github
+  version:
+    description: mbx release version to install, such as "0.4.0", or "latest"; when omitted, use mbx from PATH or install latest
+    required: false
+  github-token:
+    description: GitHub token used to resolve mbx release metadata
+    default: ${{ github.token }}
+  cache-key:
+    description: Complete primary key for the GitHub cache backend
+    required: false
+  cache-key-suffix:
+    description: Safe suffix appended to the generated primary key; cannot be used with cache-key
+    required: false
+  restore-keys:
+    description: Newline-separated restore key prefixes for the GitHub cache backend
+    required: false
+  cache-generation:
+    description: Value included in generated GitHub cache keys; change it to start fresh
+    default: v1
+  github-cache-mode:
+    description: GitHub cache payload, either the warm Cargo "target" tree with mbx's incremental state for workspace crates, or portable mbx "objects"
+    default: target
+  isolate-objects-cache:
+    description: Use a private RUNNER_TEMP mbx store and bundle for GitHub objects caching; intended for disposable hosted runners
+    default: "false"
+  clean-target-before-export:
+    description: Remove this workspace's managed Cargo target before exporting an isolated objects cache; enable only after all target consumers finish
+    default: "false"
+  save-on-workflow-dispatch:
+    description: Save the GitHub cache after a successful workflow_dispatch run; enable only in trusted workflows
+    default: "false"
+  save-on-pull-request:
+    description: Save the GitHub cache after a successful same-repository pull_request run, scoped to that pull request; fork pull requests never save
+    default: "false"
+  save-on-protected-branch:
+    description: Save the GitHub cache after a successful push to a protected non-default branch
+    default: "false"
+  toolchain:
+    description: Rust toolchain the build names on its own command line, such as "1.91"; the generated cache key follows it instead of the default rustc
+    required: false
+  working-directory:
+    description: Cargo workspace directory, relative to the job's working directory; the "target" payload caches its target tree and prunes it against that workspace
+    default: .
+  cache-links:
+    description: Cache native links; "auto" enables this on Linux; the "target" payload keeps it off when the job sets MBX_CACHE_DIR or MBX_EAGER_INCREMENTAL
+    default: auto
+  compiler-warm:
+    description: On Linux with the GitHub backend, read the Rust toolchain's recorded pages into memory in the background while the cache restores, and carry that page map between jobs; set to "false" to turn it off
+    default: "true"
+  raise-dirty-page-limits:
+    description: On GitHub-hosted Linux runners, raise the kernel's dirty-page limits (vm.dirty_background_ratio to 50, vm.dirty_ratio to 80) for the rest of the job so restoring the cache and the build's writes are not held to the disk's write speed; does nothing on self-hosted runners, macOS or Windows; set to "false" to keep the runner's values
+    default: "true"
+  restore-source-times:
+    description: In the default target mode of the GitHub backend, give git-tracked files that have not changed since the restored cache was saved the modification times they had in the saving job, and every other tracked file and directory a later time, so Cargo does not rebuild workspace crates whose sources are unchanged; a crate or build script that also read a file git does not track is still rebuilt in every job; does nothing when the checkout is not a git repository, git is not on PATH, or the target directory held files before the cache was restored; set to "false" to leave modification times alone
+    default: "true"
+  selective-restore:
+    description: In the default target mode of the GitHub backend on Linux, a job that only restores the cache (it will not save one) leaves out of the restore the output files and Cargo fingerprints of the workspace crates its build will compile again, and the mbx incremental state of the workspace crates it will not compile; which crates those are is worked out from the tracked files that changed since the cache was saved, and a wrong guess only makes Cargo build a crate again; needs restore-source-times and GNU tar, and the whole cache is restored when either is missing, when the restore fails, and in every job that saves the cache; does nothing on macOS and Windows, where every job restores the whole cache; set to "false" to always restore the whole cache
+    default: "true"
+  restore-generated-files:
+    description: In the default target mode of the GitHub backend, a file that a workspace build script generated beside its sources, in a path git ignores, and asked Cargo to watch is saved with the cache and put back in the next job when the checkout does not have it, so Cargo does not run that script again and rebuild the package in every job; the build then uses the file as it was when the cache was saved; needs restore-source-times; set to "false" to have such scripts run in every job
+    default: "true"
+  remote-url:
+    description: Remote cache URL for the remote backend, either a cache server or an s3:// bucket; when omitted, MBX_REMOTE_URL from an earlier step is kept
+    required: false
+  server-url:
+    description: Alias for remote-url
+    required: false
+  namespace:
+    description: Cache namespace for the remote backend; when omitted, MBX_REMOTE_NAMESPACE from an earlier step is kept
+    required: false
+  token:
+    description: Bearer token for a remote cache server
+    required: false
+  token-file:
+    description: File containing a bearer token for a remote cache server
+    required: false
+  oidc-audience:
+    description: OIDC audience for a remote cache server; the job needs id-token write permission
+    required: false
+  remote-mode:
+    description: Requested remote mode (read-write, read-only, or write-only); when omitted, MBX_REMOTE_MODE from an earlier step is kept, and mbx defaults to read-write
+    required: false
+  server-mode:
+    description: Alias for remote-mode
+    required: false
+
+outputs:
+  cache-hit:
+    description: Whether the exact GitHub cache key was restored
+  cache-primary-key:
+    description: Primary GitHub cache key used by the action
+  cache-save-eligible:
+    description: Whether the GitHub backend may attempt a save after a successful job; an exact cache hit or an empty payload still skips it
+  cache-save-reason:
+    description: Why the GitHub backend may or may not save, such as "fork pull request"
+  mbx-version:
+    description: Installed mbx version
+
+runs:
+  using: node24
+  main: dist/index.js
+  post: dist/index.js
+  post-if: success()
