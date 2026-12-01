@@ -1,0 +1,40 @@
+{
+  "subject": "aube",
+  "repository": "aubepkg/aube",
+  "parent": "c95323dfd3082a242faf51b20ac5cf028f137538",
+  "toolchain": "1.100.1",
+  "rows": [
+    "cargo",
+    "swatinem",
+    "kache",
+    "kache-executables",
+    "mbx-shared",
+    "mbx-action-changed"
+  ],
+  "cases": [
+    {
+      "name": "no-change",
+      "ref": "c95323dfd3082a242faf51b20ac5cf028f137538"
+    },
+    {
+      "name": "next-commit-top",
+      "ref": "c95323dfd3082a242faf51b20ac5cf028f137538",
+      "revert": "e040ee1f",
+      "expect": "12fe9a33cbad9b7a37dd48cbb8d4ded008beff1c"
+    },
+    {
+      "name": "next-commit-resolver",
+      "ref": "c95323dfd3082a242faf51b20ac5cf028f137538",
+      "revert": "478121b5",
+      "expect": "ff029f81ee83c5fbfa26bb88539a0d25f938eaff"
+    }
+  ],
+  "trials": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "first_build_trials": 3
+}

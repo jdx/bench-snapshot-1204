@@ -1,0 +1,3769 @@
+//! Cache Cargo build-script execution after the script has declared its inputs.
+
+use crate::ar::ArDeterminism;
+use crate::materialize::{
+    apply_file_mode, denormalize_output_text, file_mode, find_blobs,
+    normalize_output_text_with_aliases, read_canonical_blob, read_verified_blob, record_action_hit,
+    replay_bytes, staging_directory, validate_file_mode,
+};
+use crate::session;
+use eyre::{Context as _, Result, bail};
+use mbx_cache_core::{
+    ActionPrediction, AgentRequest, AgentResponse, CacheDigest, CacheDirectory, CacheDirectoryNode,
+    CacheFileNode, CacheSymlinkNode, FileDigestCache, FileDigestResolution, FileDigestScope,
+    FileIdentity, NoFileDigestCache, RecordedFileDigest, RemoteActionResult, RestoreStats,
+    canonical_json, digest_file, digest_file_validated,
+};
+use mbx_cache_rustc::PathMapping;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Instant, SystemTime};
+
+pub(crate) const ADAPTER: &str = "build-script";
+
+/// The build-script prediction version this client writes. A change that a
+/// released reader would refuse also needs a new
+/// [`mbx_cache_core::TASK_MANIFEST_GENERATION`].
+pub(crate) const PREDICTION_VERSION: u8 = 5;
+
+/// The build-script action descriptor schema this client writes.
+///
+/// Results stored before resolved stream roots were normalized may still
+/// contain the publishing checkout's canonical target paths. Keys before 6
+/// named no profile, so profiles that compile a script identically shared
+/// their runs.
+pub(crate) const ACTION_SCHEMA_VERSION: u8 = 6;
+
+#[derive(Debug, Serialize)]
+struct Invocation<'a> {
+    binary_action: &'a CacheDigest,
+    kind: &'static str,
+    version: u8,
+}
+
+#[derive(Debug, Serialize)]
+struct Action<'a> {
+    /// The `ZERO_AR_DATE` the script will read, so a change of archive policy
+    /// is a different entry instead of a stale restore. See [`crate::ar`].
+    archive_timestamps: Option<&'a str>,
+    binary_action: &'a CacheDigest,
+    cargo_environment: &'a BTreeMap<String, Option<String>>,
+    /// The package directory of a result kept per checkout. Checkouts that
+    /// share one target directory share `OUT_DIR` too, so that alone does not
+    /// tell them apart. Absent from every other key, which stays as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout: Option<&'a str>,
+    /// The spellings, at this location, of each root other than `OUT_DIR`
+    /// that the output embeds. A result that names only roots every checkout
+    /// shares, such as `CARGO_HOME` or a registry package's directory, is then
+    /// reused across checkouts. Absent from every key without such a root.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    embedded_roots: &'a BTreeMap<&'static str, BTreeSet<String>>,
+    environment: &'a BTreeMap<String, Option<String>>,
+    /// The commit checked out around the package, `null` when there is none,
+    /// for a result keyed on it: its output embedded that commit, or no
+    /// commit could be read when it ran. Absent from every other key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head: Option<Option<&'a str>>,
+    inputs: &'a BTreeMap<String, InputState>,
+    kind: &'static str,
+    out_dir: Option<&'a str>,
+    /// The profile directory the script runs for, such as `${target}/debug`.
+    /// `OUT_DIR`'s placeholder hides it and the binary's own key is the same
+    /// in every profile that compiles it identically, yet a script can read
+    /// the profile out of `OUT_DIR` and emit something that names it.
+    profile: &'a str,
+    version: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum InputState {
+    Missing,
+    /// A path through a regular file, which can never exist.
+    BlockedByFile,
+    File {
+        digest: CacheDigest,
+    },
+    Directory {
+        digest: CacheDigest,
+    },
+    Symlink {
+        target: String,
+        referent: Box<InputState>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Prediction {
+    #[serde(default)]
+    default_package: bool,
+    /// The roots, named by their environment variables, whose paths the
+    /// output embeds. Version 4 records them; earlier versions only recorded
+    /// whether there was any, and key a non-portable result on `OUT_DIR`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    embedded_roots: Vec<String>,
+    environment: Vec<String>,
+    /// Whether the key names the commit checked out around the package.
+    /// Version 5 sets it when the output embedded that commit, or when no
+    /// commit could be read, so a checkout that has one does not reuse the
+    /// result. Earlier versions never looked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    head: bool,
+    inputs: Vec<String>,
+    portable_out_dir: bool,
+    version: u8,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    kind: String,
+    stderr: CacheDigest,
+    stdout: CacheDigest,
+    version: u8,
+}
+
+struct Restored {
+    stats: RestoreStats,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Preserve the real program beside Cargo's expected path and replace it with mbx.
+pub(crate) fn install(executable: &Path, binary_action: &CacheDigest) -> Result<()> {
+    // Cargo decides whether a build-script compilation is fresh partly by
+    // comparing this path's mtime with its dependencies. The path becomes a
+    // shim below, but it still has to look as new as the binary it represents:
+    // copying the mbx executable can otherwise give it mbx's older mtime and
+    // make Cargo compile the build script again on every invocation.
+    let modified = std::fs::metadata(executable)?
+        .modified()
+        .wrap_err("failed to inspect the build-script modification time")?;
+    let real = session::build_script_real_path(executable);
+    let temporary = real.with_extension("mbx-real-new");
+    let _ = std::fs::remove_file(&temporary);
+    std::fs::copy(executable, &temporary).wrap_err("failed to preserve the build script")?;
+    // `copy` carries the source's mode, and a build script restored by hard
+    // link is the store's read-only object, so this copy of it cannot be
+    // opened for writing. The timestamp is set through a read-only handle,
+    // which an owner may do and which works whichever way the restore landed.
+    crate::materialize::set_modified(&temporary, modified)?;
+    let _ = std::fs::remove_file(&real);
+    std::fs::rename(&temporary, &real)?;
+    std::fs::write(
+        build_script_action_path(&real),
+        canonical_json(binary_action)?,
+    )?;
+
+    // Unix needs only a tiny launcher at each Cargo-owned path. Pin one mbx
+    // binary beside the profile and let every launcher exec it while carrying
+    // its own path out of band. Besides saving local disk, keeping the launchers
+    // distinct preserves the mtimes Cargo uses for freshness. Windows keeps the
+    // self-contained executable because Cargo needs a PE binary there.
+    let mbx = std::env::current_exe().wrap_err("failed to locate the mbx shim")?;
+    let _ = std::fs::remove_file(executable);
+    let installed = install_launcher(&mbx, executable).and_then(|_| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(executable)?
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+    });
+    if let Err(error) = installed {
+        let _ = std::fs::rename(&real, executable);
+        return Err(error).wrap_err("failed to install the build-script shim");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+    let depth = profile_depth(executable);
+    let profile = executable
+        .ancestors()
+        .nth(depth)
+        .ok_or_else(|| std::io::Error::other("build-script path has no Cargo profile directory"))?;
+    let metadata = std::fs::metadata(mbx)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let absolute = std::path::absolute(mbx)?;
+    let mut identity = absolute.as_os_str().as_encoded_bytes().to_vec();
+    identity.push(0);
+    identity.extend_from_slice(&metadata.len().to_le_bytes());
+    identity.extend_from_slice(&modified.map_or(0, |time| time.as_nanos()).to_le_bytes());
+    let identity = CacheDigest::blake3(&identity);
+    // Put the pinned binary under the profile, which every build script of
+    // that profile shares, so the launcher stays portable when a target
+    // directory moves between checkouts or CI runners.
+    let relative = PathBuf::from(".mbx-build-script-shims")
+        // Sixteen hex digits name the binary uniquely enough, and keep the
+        // path short enough for a shebang line.
+        .join(identity.hash.get(..16).unwrap_or(&identity.hash))
+        .join("mbx");
+    let pinned = profile.join(&relative);
+    install_pinned_binary(mbx, &pinned)?;
+    // Name the pinned binary as the interpreter when the kernel can take it
+    // from a shebang. A shell launcher drops every variable whose name is not
+    // a shell identifier (dash does), and Cargo passes some, such as tauri's
+    // `DEP_TAURI_CORE:PATH__...`, to the build script. The kernel hands the
+    // interpreter the script's path as its first argument, which is how the
+    // shim learns which build script it stands in for.
+    let launcher = absolute_shebang(&profile.join(&relative))
+        .unwrap_or_else(|| shell_launcher(&relative, depth));
+    std::fs::write(executable, launcher)?;
+    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755))?;
+    // Recorded only once the launcher is in place, so a failed install is not
+    // taken for a profile whose launchers are all current. Written on every
+    // install: rewriting a few bytes is cheaper than reading them first, and
+    // it keeps a moved profile's marker current.
+    if let Some(root) = crate::target_seed::launcher_root(profile) {
+        let _ = std::fs::write(profile.join(crate::target_seed::LAUNCHER_ROOT_MARKER), root);
+    }
+    Ok(())
+}
+
+/// The launcher for a path no shebang can name: a shell script that reaches the
+/// pinned binary by a path relative to itself, `depth` levels below the profile.
+#[cfg(unix)]
+fn shell_launcher(relative: &Path, depth: usize) -> String {
+    format!(
+        "#!/bin/sh\n{}=\"$0\" exec \"$(dirname \"$0\")/{}{}\" \"$@\"\n",
+        session::BUILD_SCRIPT_SHIM_PATH_ENV,
+        "../".repeat(depth - 1),
+        relative.to_string_lossy(),
+    )
+}
+
+/// The longest shebang line Linux has historically accepted, `#!` included.
+#[cfg(unix)]
+const SHEBANG_LIMIT: usize = 127;
+
+/// A shebang line that runs `interpreter` directly, if the kernel will accept
+/// it: the path has to be absolute, free of whitespace (the kernel splits the
+/// line there), and short enough to fit.
+#[cfg(unix)]
+fn absolute_shebang(interpreter: &Path) -> Option<String> {
+    let interpreter = std::path::absolute(interpreter).ok()?;
+    let interpreter = interpreter.to_str()?;
+    let acceptable = !interpreter.contains(char::is_whitespace)
+        && !interpreter.contains('\0')
+        && interpreter.len() + 2 <= SHEBANG_LIMIT;
+    acceptable.then(|| format!("#!{interpreter}\n"))
+}
+
+/// Point a launcher copied from another target directory at the mbx pinned in
+/// `profile`, which the launcher sits `depth` levels below. A launcher that is
+/// not a direct shebang one is left alone, since its relative path already
+/// resolves in the copy.
+///
+/// The launcher is replaced rather than edited, because the copy may share its
+/// inode with the donor's.
+#[cfg(unix)]
+pub(crate) fn retarget_launcher(
+    launcher: &Path,
+    profile: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    const MARKER: &str = "/.mbx-build-script-shims/";
+    let metadata = std::fs::metadata(launcher)?;
+    if metadata.len() > 4096 {
+        return Ok(());
+    }
+    let Ok(content) = std::fs::read_to_string(launcher) else {
+        return Ok(());
+    };
+    let Some(line) = content.strip_prefix("#!") else {
+        return Ok(());
+    };
+    let Some((_, rest)) = line.split_once(MARKER) else {
+        return Ok(());
+    };
+    if line.lines().count() != 1 || line.contains(' ') {
+        return Ok(());
+    }
+    let interpreter = std::path::absolute(profile)?
+        .join(".mbx-build-script-shims")
+        .join(rest.trim_end());
+    // The receiving profile's path may be too long for a shebang even though
+    // the donor's was not, so fall back to the relative shell launcher.
+    let shebang = absolute_shebang(&interpreter).unwrap_or_else(|| {
+        shell_launcher(
+            &Path::new(".mbx-build-script-shims").join(rest.trim_end()),
+            depth,
+        )
+    });
+    if shebang == content {
+        return Ok(());
+    }
+    let modified = metadata.modified()?;
+    let temporary = tempfile::NamedTempFile::new_in(launcher.parent().unwrap_or(profile))?;
+    std::fs::write(temporary.path(), shebang)?;
+    std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o755))?;
+    crate::materialize::set_modified(temporary.path(), modified)
+        .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+    temporary.persist(launcher).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// How many levels a build-script executable sits below its Cargo profile
+/// directory: `<profile>/build/<unit>/<name>` before Cargo 1.100, and
+/// `<profile>/build/<package>/<hash>/out/<name>` from it. An old-layout unit
+/// directory is `<package>-<hash>`, so it is never named `out`.
+#[cfg(unix)]
+fn profile_depth(executable: &Path) -> usize {
+    if executable.parent().and_then(Path::file_name) == Some("out".as_ref()) {
+        5
+    } else {
+        3
+    }
+}
+
+#[cfg(unix)]
+fn install_pinned_binary(mbx: &Path, destination: &Path) -> std::io::Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| std::io::Error::other("pinned shim has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+
+    // macOS can SIGKILL an exec through a hard link created moments earlier.
+    // A copied inode published by rename does not hit that kernel race. Races
+    // between installers are harmless because this identity names identical
+    // mbx bytes, and rename keeps the destination complete at every instant.
+    #[cfg(target_os = "macos")]
+    {
+        if destination.exists() {
+            return Ok(());
+        }
+        let temporary = tempfile::NamedTempFile::new_in(parent)?;
+        std::fs::copy(mbx, temporary.path())?;
+        let mut permissions = std::fs::metadata(temporary.path())?.permissions();
+        permissions.set_mode(permissions.mode() | 0o100);
+        std::fs::set_permissions(temporary.path(), permissions)?;
+        let (file, temporary) = temporary.into_parts();
+        drop(file);
+        temporary
+            .persist(destination)
+            .map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        match std::fs::hard_link(mbx, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(_) => {}
+        }
+
+        let temporary = tempfile::NamedTempFile::new_in(parent)?;
+        std::fs::copy(mbx, temporary.path())?;
+        let mut permissions = std::fs::metadata(temporary.path())?.permissions();
+        permissions.set_mode(permissions.mode() | 0o100);
+        std::fs::set_permissions(temporary.path(), permissions)?;
+        let (file, temporary) = temporary.into_parts();
+        drop(file);
+        match std::fs::hard_link(&temporary, destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+fn install_launcher(mbx: &Path, executable: &Path) -> std::io::Result<()> {
+    std::fs::copy(mbx, executable).map(|_| ())
+}
+
+/// Apply mbx's archive-timestamp policy to a build script's environment.
+///
+/// Set on every host rather than only on macOS: the variable is read by Apple's
+/// archive tools wherever they run, which includes cctools cross-compiling to
+/// an Apple target from Linux, and is inert for toolchains that do not know it.
+/// See [`crate::ar`] for why the timestamp matters to the cache.
+fn apply_ar_determinism(command: &mut Command) {
+    let inherited = std::env::var_os(crate::ar::ZERO_AR_DATE).is_some();
+    if crate::ar::normalizes(ar_mode(), ar_profile().as_deref(), inherited) {
+        command.env(crate::ar::ZERO_AR_DATE, "1");
+    }
+}
+
+fn ar_mode() -> ArDeterminism {
+    std::env::var(session::AR_DETERMINISM_ENV).map_or_else(
+        |_| ArDeterminism::default(),
+        |value| ArDeterminism::parse(&value),
+    )
+}
+
+fn ar_profile() -> Option<String> {
+    std::env::var(crate::ar::PROFILE).ok()
+}
+
+/// The `ZERO_AR_DATE` this build script will see, for its cache key.
+fn archive_timestamp_key() -> Option<String> {
+    // `var_os`, matching `apply_ar_determinism`: the two have to agree about
+    // whether a value was inherited, including one that is not UTF-8.
+    let inherited = std::env::var_os(crate::ar::ZERO_AR_DATE);
+    crate::ar::effective_zero_ar_date(ar_mode(), ar_profile().as_deref(), inherited.as_deref())
+}
+
+/// Time this build-script run as its own unit, until the returned guard drops.
+///
+/// Held by the shim around both the cached run and the uncached fallback, so
+/// a run that falls back is timed through the script it runs.
+pub(crate) fn start_timing() -> Option<crate::phase_timing::Invocation> {
+    let invoked = session::build_script_invocation_path()?;
+    let timing = crate::phase_timing::start("build-script", Some(stats_label()));
+    let out_dir = std::env::var_os("OUT_DIR").map(std::path::PathBuf::from);
+    let (unit_id, dependencies) =
+        crate::unit_graph::build_script_run_unit(out_dir.as_deref(), &invoked);
+    crate::phase_timing::identify(unit_id, dependencies);
+    Some(timing)
+}
+
+/// Run the preserved program without consulting the cache.
+pub(crate) fn run_real() -> ExitCode {
+    let Some(invoked) = session::build_script_invocation_path() else {
+        return ExitCode::FAILURE;
+    };
+    let Some(real) = session::find_build_script_real_path(&invoked) else {
+        eprintln!("mbx[error]: the preserved build script is missing");
+        return ExitCode::FAILURE;
+    };
+    let mut command = Command::new(real);
+    command.args(session::build_script_arguments());
+    command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
+    apply_ar_determinism(&mut command);
+    match command.status() {
+        Ok(status) => crate::materialize::exit_code(status),
+        Err(error) => {
+            eprintln!("mbx[error]: failed to execute the build script: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn run() -> Result<ExitCode> {
+    let invoked = session::build_script_invocation_path()
+        .ok_or_else(|| eyre::eyre!("build-script shim has no argv0"))?;
+    let real = session::find_build_script_real_path(&invoked)
+        .ok_or_else(|| eyre::eyre!("preserved build script is missing"))?;
+    let action_path = build_script_action_path(&real);
+    let action_bytes = std::fs::read(&action_path)?;
+    let binary_action: CacheDigest = serde_json::from_slice(&action_bytes)?;
+    if binary_action.validate().is_err() || canonical_json(&binary_action)? != action_bytes {
+        bail!("build-script binary action is not canonical");
+    }
+    let invocation_bytes = canonical_json(&Invocation {
+        binary_action: &binary_action,
+        kind: ADAPTER,
+        version: 1,
+    })?;
+    let invocation = CacheDigest::blake3(&invocation_bytes);
+    let head = checkout_head();
+
+    // Whether the run below follows a lookup. The agent counted that lookup,
+    // so the run is its miss; without one the run was never consulted.
+    let mut looked_up = false;
+    if let Some(prediction) = find_prediction(&invocation)?
+        && !prediction_predates_commit_check(&prediction, &head)
+        && let Some((action_bytes, action)) = build_action(&binary_action, &prediction, &head)?
+    {
+        looked_up = true;
+        // A result that fails to restore is a miss like any other: running the
+        // script republishes it, where bypassing would leave it broken.
+        match restore(&action, &action_bytes) {
+            Ok(Some(restored)) => {
+                record_action_hit(&action, restored.stats, &stats_label());
+                replay_bytes(&restored.stdout, &restored.stderr)?;
+                // A grouped export follows this run's receipt rather than the
+                // cumulative manifest. Keep a restored script in that receipt
+                // so the next CI job can look it up too. Recording is only
+                // bookkeeping after its output reached Cargo: a failure must
+                // not run an already-restored script a second time.
+                if let Err(error) = record_prediction(invocation, action, &prediction) {
+                    session::report_shim_warning(&format!(
+                        "restored build-script prediction was not recorded: {error:#}"
+                    ));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            Ok(None) => {}
+            Err(error) => session::report_shim_warning(&format!(
+                "build-script result was not restored: {error:#}"
+            )),
+        }
+    }
+    if !looked_up {
+        session::record_unconsulted();
+    }
+
+    let mut command = Command::new(&real);
+    command.args(session::build_script_arguments());
+    command.env_remove(session::BUILD_SCRIPT_SHIM_PATH_ENV);
+    apply_ar_determinism(&mut command);
+    let started = Instant::now();
+    let started_at = run_start_stamp();
+    let output = command
+        .output()
+        .wrap_err("failed to execute the build script")?;
+    session::record_compiler_invocation(
+        if looked_up { "miss" } else { "unconsulted" },
+        Some(&stats_label()),
+        crate::util::duration_ns(started.elapsed()),
+    );
+    replay_bytes(&output.stdout, &output.stderr)?;
+    if !output.status.success() {
+        return Ok(crate::materialize::exit_code(output.status));
+    }
+
+    let caching = (|| -> Result<()> {
+        let CheckoutHead::Read(commit) = &head else {
+            record_bypass("build-script-unreadable-head");
+            return Ok(());
+        };
+        if checkout_head() != head {
+            // The script may have read either commit, so the output cannot be
+            // searched for the one it embeds.
+            record_bypass("build-script-head-moved");
+            return Ok(());
+        }
+        let Some(prediction) = parse_prediction(&output.stdout, &output.stderr, commit.as_deref())?
+        else {
+            record_bypass("build-script-always-rerun");
+            return Ok(());
+        };
+        let Some((action_bytes, action)) = build_action(&binary_action, &prediction, &head)? else {
+            record_bypass("build-script-always-rerun");
+            return Ok(());
+        };
+        if declared_inputs_changed_since(&prediction, started_at)? {
+            // The result is keyed to the inputs as the run left them, but the
+            // script read them as they were before. Cargo runs it again, and
+            // that run starts from the tree this one left.
+            record_bypass("build-script-wrote-its-inputs");
+            return Ok(());
+        }
+        publish(&action, &action_bytes, &output.stdout, &output.stderr)?;
+        record_prediction(invocation, action, &prediction)
+    })();
+    if let Err(error) = caching {
+        // The script has already run and its streams have already reached
+        // Cargo. Cache bookkeeping may fail, but retrying the program would
+        // duplicate arbitrary side effects and every emitted directive.
+        session::report_unstored("build-script result", &error);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn record_bypass(kind: &str) {
+    let _ = session::request_agent(&[AgentRequest::RecordBypass { kind: kind.into() }]);
+}
+
+/// The package Cargo is running this build script for, when it says.
+fn cargo_package_name() -> Option<String> {
+    std::env::var("CARGO_PKG_NAME")
+        .ok()
+        .filter(|name| !name.is_empty() && name.len() <= 200 && !name.chars().any(char::is_control))
+}
+
+/// The label a run is recorded under, as its timing names it: every package's
+/// build script is the crate `build_script_build`, so that alone would merge
+/// them all in the slow-compilation report. The crate name is kept when Cargo
+/// did not provide a package.
+fn stats_label() -> String {
+    cargo_package_name().map_or_else(
+        || "build_script_build".into(),
+        |package| format!("{package} build script"),
+    )
+}
+
+fn build_script_action_path(real: &Path) -> PathBuf {
+    let mut path = real.as_os_str().to_os_string();
+    path.push(".action");
+    PathBuf::from(path)
+}
+
+fn find_prediction(invocation: &CacheDigest) -> Result<Option<Prediction>> {
+    let task = std::env::var(session::BUILD_ENV).wrap_err("build session has no task identity")?;
+    let responses = session::request_agent(&[AgentRequest::FindActionPrediction {
+        task,
+        invocation: invocation.clone(),
+    }])?;
+    match responses.into_iter().next() {
+        Some(AgentResponse::ActionPrediction {
+            prediction: Some(found),
+        }) if found.adapter == ADAPTER && found.invocation == *invocation => {
+            let prediction = decode_prediction(&found.payload)?;
+            // Older predictions judged portability without resolving symlinks
+            // in the output, so a portable verdict cannot be trusted. Treat
+            // the prediction as absent and let the run record a current one.
+            Ok((!prediction_predates_resolved_paths(&prediction)).then_some(prediction))
+        }
+        Some(AgentResponse::ActionPrediction { prediction: None }) => Ok(None),
+        Some(AgentResponse::Error { message }) => bail!(message),
+        _ => bail!("cache agent returned an unexpected build-script prediction response"),
+    }
+}
+
+fn decode_prediction(payload: &str) -> Result<Prediction> {
+    let value: serde_json::Value = serde_json::from_str(payload)?;
+    if canonical_json(&value)? != payload.as_bytes() {
+        bail!("cached build-script prediction is unsupported");
+    }
+    let has_default_package = value
+        .as_object()
+        .is_some_and(|value| value.contains_key("default_package"));
+    let prediction: Prediction = serde_json::from_value(value)?;
+    let supported_version = match prediction.version {
+        // Version 1 predates Cargo-default package inputs. Every prediction it
+        // stored came from explicit rerun directives, so false is exact.
+        1 => !has_default_package && !prediction.default_package,
+        2 | 3 => has_default_package && prediction.embedded_roots.is_empty(),
+        // Version 4 names the embedded roots, and is portable exactly when
+        // it names none. Version 5 also says whether the key names the
+        // checked-out commit.
+        4 | 5 => {
+            has_default_package
+                && prediction.portable_out_dir == prediction.embedded_roots.is_empty()
+                && prediction
+                    .embedded_roots
+                    .iter()
+                    .all(|name| EMBEDDABLE_ROOTS.contains(&name.as_str()))
+        }
+        _ => false,
+    };
+    if !supported_version
+        || (prediction.head && prediction.version < 5)
+        || (prediction.default_package
+            && (prediction.inputs != ["${build_script_manifest_dir}"]
+                || !prediction.environment.is_empty()))
+    {
+        bail!("cached build-script prediction is unsupported");
+    }
+    Ok(prediction)
+}
+
+/// Whether a prediction's portable verdict came from a check that searched
+/// only the spellings in the environment. Version 3 also searches the
+/// symlink-resolved ones.
+fn prediction_predates_resolved_paths(prediction: &Prediction) -> bool {
+    prediction.portable_out_dir && prediction.version < 3
+}
+
+/// Whether a prediction was recorded without checking the output for the
+/// commit while a commit is checked out now. Before version 5 a result that
+/// embeds the commit was keyed without it, so a checkout of another commit
+/// would replay it. With no commit checked out there is none to go stale,
+/// which keeps registry packages' results.
+fn prediction_predates_commit_check(prediction: &Prediction, head: &CheckoutHead) -> bool {
+    prediction.version < 5 && *head != CheckoutHead::Read(None)
+}
+
+fn record_prediction(
+    invocation: CacheDigest,
+    action: CacheDigest,
+    prediction: &Prediction,
+) -> Result<()> {
+    let task = std::env::var(session::BUILD_ENV)?;
+    let payload = prediction_payload(prediction)?;
+    let responses = session::request_agent(&[AgentRequest::RecordActionPrediction {
+        task,
+        prediction: ActionPrediction {
+            invocation,
+            action,
+            adapter: ADAPTER.into(),
+            payload,
+        },
+    }])?;
+    match responses.into_iter().next() {
+        Some(AgentResponse::ActionPredictionRecorded) => Ok(()),
+        Some(AgentResponse::Error { message }) => bail!(message),
+        _ => bail!("cache agent did not record the build-script prediction"),
+    }
+}
+
+/// Serialize a prediction in the schema version that produced it.
+///
+/// A restored v1 prediction has no `default_package` field. Re-recording it
+/// with the current Rust type would add that false field, turning it into an
+/// invalid hybrid which the v1 decoder deliberately rejects on the next run.
+fn prediction_payload(prediction: &Prediction) -> Result<String> {
+    let mut payload = serde_json::to_value(prediction)?;
+    if prediction.version == 1 {
+        let object = payload
+            .as_object_mut()
+            .ok_or_else(|| eyre::eyre!("build-script prediction did not serialize to an object"))?;
+        object.remove("default_package");
+    }
+    Ok(String::from_utf8(canonical_json(&payload)?)?)
+}
+
+/// Whether a directive hands the linker a path in the target directory that
+/// is not inside `OUT_DIR`. Only `OUT_DIR` is restored on a hit, so a link path
+/// elsewhere (rusty_v8 downloads its archive to `gn_out/obj`) would be replayed
+/// pointing at nothing, and the script has to run again in every checkout.
+/// `OUT_DIR` normalizes to its own placeholder, so any `${target` left in the
+/// value is a path outside it, as is a `..` that climbs out of `OUT_DIR`.
+fn links_outside_out_dir(directive: &str, mappings: &[PathMapping]) -> bool {
+    let Some((name, value)) = directive.split_once('=') else {
+        return false;
+    };
+    let links = name.starts_with("rustc-link-search")
+        || name.starts_with("rustc-link-arg")
+        || name.starts_with("rustc-cdylib-link-arg")
+        || name == "rustc-flags";
+    if !links {
+        return false;
+    }
+    let value = normalize_environment_value(value, mappings);
+    // Normalization is textual, so `${build_script_out_dir}/../native` still
+    // reads as inside `OUT_DIR` while naming a sibling. Resolve parent
+    // components lexically: a path rooted in `OUT_DIR` that stays below it is
+    // restored, and any other `..` may leave the restored tree.
+    //
+    // A relative path is resolved by the linker from the build script's working
+    // directory, which can place it in the target directory too.
+    let bases = relative_bases();
+    // The word after `-l` or `-framework` names a library, not a path.
+    let mut names_library = false;
+    let relative_in_target = {
+        value.split(' ').any(|word| {
+            let skip = std::mem::replace(
+                &mut names_library,
+                matches!(word, "-l" | "-framework" | "-weak_framework"),
+            );
+            !skip
+                && word
+                    .split(['=', ','])
+                    .any(|token| relative_token_is_in_target(token, &bases, mappings))
+        })
+    };
+    relative_in_target
+        || value.contains("${target")
+        || value.split([' ', '=', ',']).any(|token| {
+            let rooted = token
+                .strip_prefix("${build_script_out_dir")
+                .and_then(|rest| rest.split_once('}'))
+                .map(|(_, rest)| rest);
+            let mut depth = 0_usize;
+            for part in rooted.unwrap_or(token).split(['/', '\\']) {
+                match part {
+                    ".." if rooted.is_some() && depth > 0 => depth -= 1,
+                    ".." => return true,
+                    "" | "." => {}
+                    _ => depth += 1,
+                }
+            }
+            false
+        })
+}
+
+/// The directories a relative link path may be resolved from: the build
+/// script's working directory, and the workspace root that rustc runs in.
+fn relative_bases() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    bases.extend(std::env::current_dir().ok());
+    bases.extend(std::env::var_os(session::WORKSPACE_ROOT_ENV).map(PathBuf::from));
+    bases
+}
+
+/// Whether a relative path argument lands in the target directory from any of
+/// `bases` once its `.` and `..` components are resolved.
+fn relative_token_is_in_target(token: &str, bases: &[PathBuf], mappings: &[PathMapping]) -> bool {
+    // An attached `-L<path>` carries its path after the flag.
+    let token = token.strip_prefix("-L").unwrap_or(token);
+    let path = Path::new(token);
+    if token.is_empty() || token.starts_with(['-', '$']) || !path.is_relative() {
+        return false;
+    }
+    bases.iter().any(|base| {
+        let mut resolved = PathBuf::new();
+        for component in base.join(path).components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    resolved.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => resolved.push(other),
+            }
+        }
+        normalize_environment_value(&resolved.to_string_lossy(), mappings).contains("${target")
+    })
+}
+
+/// Whether recorded output carries such a directive. Predictions stored before
+/// this check existed can still resolve to one.
+fn output_links_outside_out_dir(stdout: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    output_links_outside_out_dir_with(text, &build_script_mappings())
+}
+
+fn output_links_outside_out_dir_with(text: &str, mappings: &[PathMapping]) -> bool {
+    text.lines().any(|line| {
+        line.strip_prefix("cargo::")
+            .or_else(|| line.strip_prefix("cargo:"))
+            .is_some_and(|directive| links_outside_out_dir(directive, mappings))
+    })
+}
+
+/// The prediction for a run that printed `stdout` and `stderr`, with `commit`
+/// checked out around the package (`None` when there is none).
+fn parse_prediction(
+    stdout: &[u8],
+    stderr: &[u8],
+    commit: Option<&str>,
+) -> Result<Option<Prediction>> {
+    let text = std::str::from_utf8(stdout).wrap_err("build-script stdout is not UTF-8")?;
+    let mappings = build_script_mappings();
+    let mut prediction = parse_prediction_with_mappings(text, &mappings, commit)?;
+    if let Some(prediction) = &mut prediction
+        && let Some(commit) = commit
+    {
+        prediction.head = prediction.head || embeds_commit(stderr, commit);
+    }
+    Ok(prediction)
+}
+
+fn parse_prediction_with_mappings(
+    text: &str,
+    mappings: &[PathMapping],
+    commit: Option<&str>,
+) -> Result<Option<Prediction>> {
+    let mut inputs = BTreeSet::new();
+    let mut environment = BTreeSet::new();
+    for line in text.lines() {
+        let directive = line
+            .strip_prefix("cargo::")
+            .or_else(|| line.strip_prefix("cargo:"));
+        let Some(directive) = directive else { continue };
+        if let Some(path) = directive.strip_prefix("rerun-if-changed=") {
+            // Cargo treats the empty path as an always-rerun declaration. No
+            // finite action key can preserve that contract.
+            if path.is_empty() {
+                return Ok(None);
+            }
+            let path = normalize_environment_value(path, mappings);
+            // A generated file cannot also be an input to the execution that
+            // generated it. Build scripts use this shape to make Cargo run
+            // them every time (shadow-rs does so in release builds), and
+            // publishing it under a key derived after execution makes two
+            // different results contend for one local action. Preserve the
+            // script's always-rerun contract instead of trying to cache it.
+            if path.starts_with("${build_script_out_dir}")
+                || path.starts_with("${build_script_out_dir:")
+            {
+                return Ok(None);
+            }
+            inputs.insert(path);
+        } else if let Some(name) = directive.strip_prefix("rerun-if-env-changed=")
+            && !name.is_empty()
+        {
+            environment.insert(name.to_string());
+        } else if links_outside_out_dir(directive, mappings) {
+            return Ok(None);
+        }
+    }
+    let default_package = inputs.is_empty() && environment.is_empty();
+    if default_package {
+        // With no rerun directives Cargo treats the complete package source as
+        // the build script's input. Keep that implicit declaration explicit in
+        // the prediction so equivalent package trees can share the execution.
+        inputs.insert("${build_script_manifest_dir}".into());
+    }
+    let (embedded_roots, out_dir_embeds_commit) = embedded_roots(commit)?;
+    // With no commit checked out the script saw none, and a checkout that has
+    // one must not reuse what it printed instead.
+    let head =
+        commit.is_none_or(|commit| out_dir_embeds_commit || embeds_commit(text.as_bytes(), commit));
+    Ok(Some(Prediction {
+        default_package,
+        inputs: inputs.into_iter().collect(),
+        environment: environment.into_iter().collect(),
+        head,
+        portable_out_dir: embedded_roots.is_empty(),
+        embedded_roots,
+        version: PREDICTION_VERSION,
+    }))
+}
+
+fn build_action(
+    binary_action: &CacheDigest,
+    prediction: &Prediction,
+    head: &CheckoutHead,
+) -> Result<Option<(Vec<u8>, CacheDigest)>> {
+    let head = match (prediction.head, head) {
+        (false, _) => None,
+        (true, CheckoutHead::Read(commit)) => Some(commit.as_deref()),
+        // The key needs the commit and it cannot be read.
+        (true, CheckoutHead::Unreadable) => return Ok(None),
+    };
+    let working_dir = std::env::current_dir()?;
+    let mappings = build_script_mappings();
+    let mut inputs = BTreeMap::new();
+    let mut checkout_local = false;
+    for declared in &prediction.inputs {
+        let resolved_name =
+            String::from_utf8(denormalize_output_text(declared.as_bytes(), &mappings))
+                .expect("denormalizing UTF-8 paths preserves UTF-8");
+        let path = Path::new(&resolved_name);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            working_dir.join(path)
+        };
+        let excluded = if prediction.default_package {
+            default_package_exclusions(&resolved)?
+        } else {
+            Vec::new()
+        };
+        let tree = InputTree::read(&resolved, &mappings, &excluded, &[], 0)?;
+        // Cargo reruns a script on every build when it cannot stat an explicit
+        // watch. Continued absence is not a stable execution input: the script
+        // can rely on this contract to read state it cannot otherwise declare.
+        // Check the tree used for the key itself, on lookups as well as stores,
+        // so predictions cached before this guard cannot replay stale output.
+        if tree.missing_root() || tree.blocked_by_file() {
+            return Ok(None);
+        }
+        checkout_local = checkout_local || is_git_metadata(&resolved) || tree.holds_git_metadata();
+        let state = tree.state(&mut |path| CacheDigest::blake3_file(path))?;
+        inputs.insert(declared.clone(), state);
+    }
+    let environment = prediction
+        .environment
+        .iter()
+        .map(|name| {
+            let value = std::env::var_os(name)
+                .map(|value| {
+                    value
+                        .into_string()
+                        .map_err(|_| eyre::eyre!("environment input is not UTF-8: {name}"))
+                })
+                .transpose()?
+                .map(|value| normalize_environment_value(&value, &mappings));
+            Ok((name.clone(), value))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let cargo_environment = cargo_environment(&mappings);
+    // Before version 4 a prediction only says whether the output embeds a
+    // root, so any such result is keyed on the output directory.
+    let out_dir_embedded = if prediction.version < 4 {
+        !prediction.portable_out_dir
+    } else {
+        prediction
+            .embedded_roots
+            .iter()
+            .any(|name| name == "OUT_DIR")
+    };
+    let embedded_roots = embedded_root_needles(|name| std::env::var_os(name))
+        .into_iter()
+        .filter(|(name, _)| {
+            *name != "OUT_DIR" && prediction.embedded_roots.iter().any(|root| root == name)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let out_dir = (out_dir_embedded || checkout_local)
+        .then(|| std::env::var("OUT_DIR"))
+        .transpose()?;
+    let checkout = checkout_local
+        .then(|| std::env::var("CARGO_MANIFEST_DIR"))
+        .transpose()?;
+    // Cargo always sets OUT_DIR for a script; without one there is no
+    // profile to name.
+    let profile = std::env::var_os("OUT_DIR")
+        .map(|out_dir| execution_profile(Path::new(&out_dir), &mappings))
+        .unwrap_or_default();
+    let archive_timestamps = archive_timestamp_key();
+    let bytes = canonical_json(&Action {
+        archive_timestamps: archive_timestamps.as_deref(),
+        binary_action,
+        cargo_environment: &cargo_environment,
+        checkout: checkout.as_deref(),
+        embedded_roots: &embedded_roots,
+        environment: &environment,
+        head,
+        inputs: &inputs,
+        kind: ADAPTER,
+        out_dir: out_dir.as_deref(),
+        profile: &profile,
+        version: ACTION_SCHEMA_VERSION,
+    })?;
+    let digest = CacheDigest::blake3(&bytes);
+    Ok(Some((bytes, digest)))
+}
+
+/// Cargo's build-script declarations also invalidate the package's rustc
+/// compilations. Proc macros may read these paths without putting them in
+/// dep-info, so the declarations must be hashed before any compilation lookup.
+/// Read Cargo's recorded stdout, even when execution caching is disabled or
+/// Cargo ran the build script outside mbx.
+pub(crate) struct CompilationInputs {
+    pub(crate) input: mbx_cache_rustc::ActionInput,
+    /// Cargo's own `OUT_DIR`. The shim later points the process variable at a
+    /// stable copy, so a declared `OUT_DIR` dependency has to read this value
+    /// both when the key is taken and when it is verified.
+    out_dir: PathBuf,
+    manifest_dir: PathBuf,
+    mappings: Vec<PathMapping>,
+    implicit_package: bool,
+    compiler_directories: Vec<PathBuf>,
+}
+
+impl CompilationInputs {
+    /// Read only this package's declarations, ignoring an inherited OUT_DIR
+    /// when a nested Cargo invocation compiles a package without a build script.
+    pub(crate) fn for_package(out_dir: &Path, manifest_dir: &Path) -> Result<Option<Self>> {
+        // Nested Cargo commands can inherit their caller's OUT_DIR. Cargo
+        // replaces it for a package with a build script, but leaves it alone
+        // for packages without one; those must not read the caller's inputs.
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(manifest_dir.join("Cargo.toml"))?)?;
+        let has_script = match manifest
+            .get("package")
+            .and_then(|package| package.get("build"))
+        {
+            Some(toml::Value::Boolean(enabled)) => *enabled,
+            Some(toml::Value::String(_)) => true,
+            None => manifest_dir.join("build.rs").is_file(),
+            Some(_) => bail!("unsupported Cargo build-script declaration"),
+        };
+        if has_script {
+            Self::read(out_dir, manifest_dir).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Capture Cargo's declarations using the session's shared content ledger.
+    pub(crate) fn read(out_dir: &Path, manifest_dir: &Path) -> Result<Self> {
+        Self::read_with_cache(out_dir, manifest_dir, session::file_digest_cache())
+    }
+
+    /// Capture a compilation key with an explicit ledger, including all file
+    /// contents, directory membership, symlink targets, and declared variables.
+    fn read_with_cache(
+        out_dir: &Path,
+        manifest_dir: &Path,
+        digests: &dyn FileDigestCache,
+    ) -> Result<Self> {
+        let unit = out_dir
+            .parent()
+            .ok_or_else(|| eyre::eyre!("OUT_DIR has no parent"))?;
+        // Cargo 1.100 moved the recorded output from `output` to `run/stdout`.
+        let output = if unit.join("run").is_dir() {
+            unit.join("run/stdout")
+        } else {
+            unit.join("output")
+        };
+        let mappings = build_script_mappings_with_env(|name| match name {
+            "OUT_DIR" => Some(out_dir.to_path_buf()),
+            "CARGO_MANIFEST_DIR" => Some(manifest_dir.to_path_buf()),
+            _ => std::env::var_os(name).map(PathBuf::from),
+        });
+        let mut inputs = Self {
+            input: mbx_cache_rustc::ActionInput {
+                path: output,
+                digest: CacheDigest::blake3(&[]),
+            },
+            out_dir: out_dir.to_path_buf(),
+            manifest_dir: manifest_dir.to_path_buf(),
+            mappings,
+            implicit_package: false,
+            compiler_directories: [
+                std::env::var_os(session::TARGET_DIR_ENV).map(PathBuf::from),
+                // Also covers Cargo's separate build directory, and callers
+                // without mbx's target-directory environment.
+                out_dir.ancestors().nth(3).map(Path::to_path_buf),
+            ]
+            .into_iter()
+            .flatten()
+            .map(std::fs::canonicalize)
+            .collect::<std::io::Result<_>>()?,
+        };
+        (inputs.input.digest, inputs.implicit_package) = inputs.digest(digests)?;
+        Ok(inputs)
+    }
+
+    /// Rebuild the declaration signature, rejecting explicit watches that
+    /// include compiler outputs rather than silently excluding watched files.
+    fn digest(&self, digests: &dyn FileDigestCache) -> Result<(CacheDigest, bool)> {
+        let stdout = match std::fs::read_to_string(&self.input.path) {
+            Ok(stdout) => stdout,
+            // Cargo writes the record only after the script exits, so a probe
+            // the script runs itself finds nothing yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    mbx_cache_rustc::BypassReason::BuildScriptDeclarationsPending(
+                        self.input.path.clone(),
+                    )
+                    .into(),
+                );
+            }
+            Err(error) => {
+                return Err(error).wrap_err("failed to read Cargo's build-script declarations");
+            }
+        };
+        let mut inputs = BTreeMap::new();
+        let mut environment = BTreeMap::new();
+        for line in stdout.lines() {
+            let Some(directive) = line
+                .strip_prefix("cargo::")
+                .or_else(|| line.strip_prefix("cargo:"))
+            else {
+                continue;
+            };
+            if let Some(path) = directive.strip_prefix("rerun-if-changed=") {
+                // An empty declaration asks Cargo to rerun every time. There
+                // is no finite compilation key that preserves that contract.
+                if path.is_empty() {
+                    bail!("build script declares an always-changing input");
+                }
+                let tree = InputTree::read(
+                    &self.manifest_dir.join(path),
+                    &self.mappings,
+                    &[],
+                    &self.compiler_directories,
+                    0,
+                )?;
+                inputs.insert(normalize_environment_value(path, &self.mappings), tree);
+            } else if let Some(name) = directive.strip_prefix("rerun-if-env-changed=")
+                && !name.is_empty()
+            {
+                let value = if name == "OUT_DIR" {
+                    Some(self.out_dir.as_os_str().to_owned())
+                } else {
+                    std::env::var_os(name)
+                }
+                .map(|value| {
+                    value
+                        .into_string()
+                        .map_err(|_| eyre::eyre!("environment input is not UTF-8: {name}"))
+                })
+                .transpose()?
+                // Cargo's `OUT_DIR` names the checkout; the placeholder lets
+                // checkouts with the same declarations share a key.
+                .map(|value| {
+                    if name == "OUT_DIR" {
+                        normalize_environment_value(&value, &self.mappings)
+                    } else {
+                        value
+                    }
+                });
+                environment.insert(name, value);
+            }
+        }
+        let implicit_package = inputs.is_empty() && environment.is_empty();
+        if implicit_package {
+            inputs.insert(
+                "${build_script_manifest_dir}".into(),
+                InputTree::read(
+                    &self.manifest_dir,
+                    &self.mappings,
+                    &default_package_exclusions(&self.manifest_dir)?,
+                    &[],
+                    0,
+                )?,
+            );
+        }
+        // Cargo reruns the script on every build for a path through a file,
+        // and a macro may read what lies behind it, a linked worktree's real
+        // `HEAD`, which no key covers.
+        if let Some((path, _)) = inputs.iter().find(|(_, tree)| tree.blocked_by_file()) {
+            bail!("build-script input runs through a file: {path}");
+        }
+        let mut paths = BTreeSet::new();
+        for tree in inputs.values() {
+            tree.files(&mut paths);
+        }
+        let files = compilation_file_digests(paths, digests)?;
+        let inputs = inputs
+            .into_iter()
+            .map(|(path, tree)| Ok((path, tree.state(&mut |path| Ok(files[path].clone()))?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        Ok((
+            CacheDigest::blake3(&canonical_json(&(inputs, environment))?),
+            implicit_package,
+        ))
+    }
+
+    /// Check the current bytes independently of any cached discovery digests.
+    pub(crate) fn verify(&self) -> Result<()> {
+        // Verify from disk even when the session ledger answered discovery.
+        if self.digest(&NoFileDigestCache)?.0 != self.input.digest {
+            if self.implicit_package {
+                // The implicit tree can contain runtime state (including a
+                // cache configured inside the package). Such a mutation
+                // prevents publication, but does not invalidate rustc's local
+                // result. Its actual dep-info inputs are checked separately.
+                bail!("implicit build-script inputs changed during compilation");
+            }
+            return Err(mbx_cache_rustc::BypassReason::BuildScriptInputsChanged(
+                self.input.path.clone(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Keep directory membership and symlink targets in the key while resolving
+/// regular-file contents in one ledger request for the entire declared tree.
+enum InputTree {
+    Missing,
+    BlockedByFile,
+    File(PathBuf),
+    Directory(BTreeMap<String, Self>),
+    Symlink { target: String, referent: Box<Self> },
+}
+
+impl InputTree {
+    /// Capture an input's shape, following symlinks and preserving missing paths.
+    fn read(
+        path: &Path,
+        mappings: &[PathMapping],
+        excluded: &[PathBuf],
+        compiler_directories: &[PathBuf],
+        symlink_depth: usize,
+    ) -> Result<Self> {
+        Self::read_at(
+            path,
+            mappings,
+            excluded,
+            compiler_directories,
+            symlink_depth,
+            true,
+        )
+    }
+
+    /// Check output overlap at each declared root and symlink referent; ordinary
+    /// descendants stay within the parent already checked.
+    fn read_at(
+        path: &Path,
+        mappings: &[PathMapping],
+        excluded: &[PathBuf],
+        compiler_directories: &[PathBuf],
+        symlink_depth: usize,
+        check_overlap: bool,
+    ) -> Result<Self> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            // A path through a file, such as another checkout's `.git/HEAD` read
+            // from a linked worktree, where `.git` is a file. It is as absent as
+            // a missing path, but kept apart from one in the key.
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                return Ok(Self::BlockedByFile);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(if runs_through_a_file(path) {
+                    Self::BlockedByFile
+                } else {
+                    Self::Missing
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            if symlink_depth >= 64 {
+                bail!("declared build-script input contains a symlink cycle");
+            }
+            let target = std::fs::read_link(path)?;
+            let resolved = path.parent().unwrap_or_else(|| Path::new("")).join(&target);
+            return Ok(Self::Symlink {
+                target: normalize_environment_value(&target.to_string_lossy(), mappings),
+                referent: Box::new(Self::read(
+                    &resolved,
+                    mappings,
+                    excluded,
+                    compiler_directories,
+                    symlink_depth + 1,
+                )?),
+            });
+        }
+        if check_overlap && !compiler_directories.is_empty() {
+            let resolved = std::fs::canonicalize(path)?;
+            if compiler_directories.iter().any(|directory| {
+                resolved.starts_with(directory)
+                    || (metadata.is_dir() && directory.starts_with(&resolved))
+            }) {
+                // Explicit watches must retain their complete meaning. Do not
+                // omit target files a macro might read; run rustc uncached
+                // instead of treating its own output writes as source edits.
+                return Err(
+                    mbx_cache_rustc::BypassReason::BuildScriptInputOverlapsOutputs(
+                        path.to_path_buf(),
+                    )
+                    .into(),
+                );
+            }
+        }
+        if metadata.is_file() {
+            return Ok(Self::File(path.to_path_buf()));
+        }
+        if metadata.is_dir() {
+            let children = std::fs::read_dir(path)?
+                .map(|entry| {
+                    let entry = entry?;
+                    if excluded.iter().any(|excluded| entry.path() == *excluded) {
+                        return Ok(None);
+                    }
+                    Ok(Some((
+                        entry.file_name().to_string_lossy().into_owned(),
+                        // A child's ordinary path cannot reach outside its
+                        // checked parent. Symlink referents are checked anew.
+                        Self::read_at(
+                            &entry.path(),
+                            mappings,
+                            excluded,
+                            compiler_directories,
+                            symlink_depth,
+                            false,
+                        )?,
+                    )))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            return Ok(Self::Directory(children));
+        }
+        bail!(
+            "declared build-script input is not a file or directory: {}",
+            path.display()
+        )
+    }
+
+    /// Whether the watched root is absent, including a dangling symlink.
+    /// Missing descendants of an existing directory are not explicit watches.
+    fn missing_root(&self) -> bool {
+        match self {
+            Self::Missing => true,
+            Self::Symlink { referent, .. } => referent.missing_root(),
+            Self::BlockedByFile | Self::File(_) | Self::Directory(_) => false,
+        }
+    }
+
+    /// Whether some path in the tree runs through a regular file.
+    fn blocked_by_file(&self) -> bool {
+        match self {
+            Self::BlockedByFile => true,
+            Self::Missing | Self::File(_) => false,
+            Self::Directory(children) => children.values().any(Self::blocked_by_file),
+            Self::Symlink { referent, .. } => referent.blocked_by_file(),
+        }
+    }
+
+    /// Whether a declared directory holds git metadata, by the signs
+    /// [`is_git_metadata`] looks for above a path: a `.git` entry, or `HEAD`
+    /// beside `objects` and `refs`. A script watching it can read one
+    /// checkout's `HEAD` among the others it holds. A `.git` file counts too:
+    /// a linked worktree's or a submodule's can point elsewhere by a relative
+    /// path that reads the same in every checkout.
+    fn holds_git_metadata(&self) -> bool {
+        match self {
+            Self::Directory(children) => {
+                matches!(
+                    children.get(".git"),
+                    Some(Self::Directory(_) | Self::File(_) | Self::Symlink { .. })
+                ) || (matches!(children.get("HEAD"), Some(Self::File(_)))
+                    && matches!(children.get("objects"), Some(Self::Directory(_)))
+                    && matches!(children.get("refs"), Some(Self::Directory(_))))
+                    || children.values().any(Self::holds_git_metadata)
+            }
+            Self::Symlink { referent, .. } => referent.holds_git_metadata(),
+            Self::Missing | Self::BlockedByFile | Self::File(_) => false,
+        }
+    }
+
+    /// Collect regular files across declarations for one batched ledger lookup.
+    fn files(&self, paths: &mut BTreeSet<PathBuf>) {
+        match self {
+            Self::Missing | Self::BlockedByFile => {}
+            Self::File(path) => {
+                paths.insert(path.clone());
+            }
+            Self::Directory(children) => {
+                for child in children.values() {
+                    child.files(paths);
+                }
+            }
+            Self::Symlink { referent, .. } => referent.files(paths),
+        }
+    }
+
+    /// Hash the captured tree using the caller's strategy for regular files.
+    fn state(
+        self,
+        digest_file: &mut impl FnMut(&Path) -> Result<CacheDigest>,
+    ) -> Result<InputState> {
+        Ok(match self {
+            Self::Missing => InputState::Missing,
+            Self::BlockedByFile => InputState::BlockedByFile,
+            Self::File(path) => InputState::File {
+                digest: digest_file(&path)?,
+            },
+            Self::Directory(children) => InputState::Directory {
+                digest: CacheDigest::blake3(&canonical_json(
+                    &children
+                        .into_iter()
+                        .map(|(name, tree)| Ok((name, tree.state(digest_file)?)))
+                        .collect::<Result<BTreeMap<_, _>>>()?,
+                )?),
+            },
+            Self::Symlink { target, referent } => InputState::Symlink {
+                target,
+                referent: Box::new(referent.state(digest_file)?),
+            },
+        })
+    }
+}
+
+/// Reuse only digests whose file identities still match; validate and publish
+/// misses under the same content scope used by rustc's dep-info inputs.
+fn compilation_file_digests(
+    paths: BTreeSet<PathBuf>,
+    digests: &dyn FileDigestCache,
+) -> Result<BTreeMap<PathBuf, CacheDigest>> {
+    let identified = paths
+        .into_iter()
+        .map(|path| {
+            let identity = FileIdentity::for_digest_cache(&path, &std::fs::metadata(&path)?)?;
+            Ok((path, identity))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let queries = identified
+        .iter()
+        .filter_map(|(_, identity)| identity.clone())
+        .collect::<Vec<_>>();
+    let mut resolved = digests
+        .resolve(FileDigestScope::Content, &queries)
+        .into_iter();
+    let mut files = BTreeMap::new();
+    let mut fresh = Vec::new();
+    for (path, identity) in identified {
+        let cached = identity
+            .as_ref()
+            .and_then(|identity| match resolved.next() {
+                Some(FileDigestResolution::Digest(digest))
+                    if identity.len == digest.size
+                        && identity.still_describes().unwrap_or(false) =>
+                {
+                    Some(digest)
+                }
+                _ => None,
+            });
+        let digest = if let Some(digest) = cached {
+            digest
+        } else if let Some(observed) = digest_file_validated(FileDigestScope::Content, &path)? {
+            let digest = observed
+                .resolution
+                .into_digest()
+                .ok_or_else(|| eyre::eyre!("content digest resolution returned no digest"))?;
+            if let Some(file) = observed.cache_identity
+                && file.len == digest.size
+            {
+                fresh.push(RecordedFileDigest {
+                    file,
+                    digest: digest.clone(),
+                });
+            }
+            digest
+        } else {
+            digest_file(FileDigestScope::Content, &path)?
+                .into_digest()
+                .ok_or_else(|| eyre::eyre!("content digest resolution returned no digest"))?
+        };
+        files.insert(path, digest);
+    }
+    digests.record(FileDigestScope::Content, fresh);
+    Ok(files)
+}
+
+/// Hash all files in an explicit build-script execution input without exclusions.
+#[cfg(test)]
+fn input_state(path: &Path, mappings: &[PathMapping]) -> Result<InputState> {
+    input_state_at(path, mappings, &[], 0)
+}
+
+/// Whether a watched input is a checkout's git metadata, as a script that
+/// bakes in the commit watches `HEAD` and the branch it names.
+///
+/// What it read there belongs to one checkout: a linked worktree keeps its own
+/// `HEAD` under the shared git directory, at a path every other checkout can
+/// read, so a result keyed on those files alone would restore one worktree's
+/// commit into another. A git directory is recognized by its contents, since a
+/// bare repository or a separate git directory need not be called `.git`, and
+/// by a `.git` component, since in a linked worktree that is a file. Decided
+/// whenever a key is built rather than recorded in the prediction, so it also
+/// holds for predictions published before it.
+fn is_git_metadata(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == ".git")
+        || path.ancestors().any(|directory| {
+            directory.join("HEAD").is_file()
+                && directory.join("objects").is_dir()
+                && directory.join("refs").is_dir()
+        })
+}
+
+/// Whether the nearest existing ancestor of a missing path is not a directory.
+///
+/// Unix reports such a path as "not a directory", but Windows reports it as
+/// not found, the same as any missing path.
+fn runs_through_a_file(path: &Path) -> bool {
+    for ancestor in path.ancestors().skip(1) {
+        match std::fs::metadata(ancestor) {
+            Ok(metadata) => return !metadata.is_dir(),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Hash Cargo's implicit package input while omitting package build directories.
+#[cfg(test)]
+fn package_input_state(path: &Path, mappings: &[PathMapping]) -> Result<InputState> {
+    let excluded = default_package_exclusions(path)?;
+    input_state_at(path, mappings, &excluded, 0)
+}
+
+/// What Cargo's package-wide default input leaves out of `package`.
+fn default_package_exclusions(package: &Path) -> Result<Vec<PathBuf>> {
+    let mut excluded = vec![package.join(".git"), package.join("target")];
+    if let Some(target) = std::env::var_os(session::TARGET_DIR_ENV) {
+        let target = std::path::absolute(target)?;
+        if target.starts_with(package) {
+            excluded.push(target);
+        }
+    }
+    Ok(excluded)
+}
+
+/// Preserve the execution adapter's direct content reads using the same tree
+/// representation as compilation-input discovery.
+#[cfg(test)]
+fn input_state_at(
+    path: &Path,
+    mappings: &[PathMapping],
+    excluded: &[PathBuf],
+    symlink_depth: usize,
+) -> Result<InputState> {
+    InputTree::read(path, mappings, excluded, &[], symlink_depth)?
+        .state(&mut |path| CacheDigest::blake3_file(path))
+}
+
+/// The moment a run starts, as the file system's own clock reports it.
+///
+/// File times come from a clock that can lag the one `SystemTime` reads by a
+/// tick or more, so comparing the two misjudges a write made in the first
+/// moments of a run or an input edited just before it. A file created now
+/// carries the time any write from here on will carry or exceed. The earlier of
+/// that and the process clock is used, so a file system whose clock runs ahead
+/// of this machine's (a network mount, say) cannot push the start past a write.
+/// Falls back to the process clock when no file can be made.
+fn run_start_stamp() -> SystemTime {
+    let now = SystemTime::now();
+    let stamp = std::env::var_os("OUT_DIR").and_then(|out_dir| {
+        let path = Path::new(&out_dir).join(format!(".mbx-run-start-{}", std::process::id()));
+        std::fs::write(&path, b"").ok()?;
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let _ = std::fs::remove_file(&path);
+        modified
+    });
+    stamp.map_or(now, |stamp| stamp.min(now))
+}
+
+/// Whether anything a prediction declares as an input was modified at or after
+/// `started`.
+fn declared_inputs_changed_since(prediction: &Prediction, started: SystemTime) -> Result<bool> {
+    let since = started;
+    let mappings = build_script_mappings();
+    let working_dir = std::env::current_dir()?;
+    for declared in &prediction.inputs {
+        let resolved_name =
+            String::from_utf8(denormalize_output_text(declared.as_bytes(), &mappings))
+                .expect("denormalizing UTF-8 paths preserves UTF-8");
+        let path = working_dir.join(resolved_name);
+        let excluded = if prediction.default_package {
+            default_package_exclusions(&path)?
+        } else {
+            Vec::new()
+        };
+        if modified_since(&path, &excluded, since, 0)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn modified_since(
+    path: &Path,
+    excluded: &[PathBuf],
+    since: SystemTime,
+    symlink_depth: usize,
+) -> Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing input may have been there when the script started.
+            // Removing it changed its parent directory.
+            // Look at the nearest directory that still exists, following a
+            // link: unlinking through one changes the directory it points to.
+            // A link that was replaced during the run shows in its own time.
+            for ancestor in path.ancestors().skip(1) {
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(own) => {
+                        // A link whose target is gone cannot say what happened
+                        // to it, so count it as a change.
+                        let Ok(target) = std::fs::metadata(ancestor) else {
+                            return Ok(true);
+                        };
+                        return Ok(own.modified()? >= since || target.modified()? >= since);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.modified()? >= since {
+        return Ok(true);
+    }
+    if metadata.file_type().is_symlink() {
+        if symlink_depth >= 64 {
+            return Ok(false);
+        }
+        let target = std::fs::read_link(path)?;
+        let resolved = path.parent().unwrap_or_else(|| Path::new("")).join(target);
+        return modified_since(&resolved, excluded, since, symlink_depth + 1);
+    }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if !excluded.iter().any(|excluded| entry.path() == *excluded)
+                && modified_since(&entry.path(), excluded, since, symlink_depth)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The roots whose paths an output may embed, named by the variables that
+/// hold them. Each has its own placeholder in the cached directives.
+const EMBEDDABLE_ROOTS: [&str; 5] = [
+    "OUT_DIR",
+    "CARGO_MANIFEST_DIR",
+    session::WORKSPACE_ROOT_ENV,
+    session::TARGET_DIR_ENV,
+    "CARGO_HOME",
+];
+
+/// Each set root with its spellings: the value as given and, where it
+/// differs, the symlink-resolved path a script gets from `canonicalize`.
+///
+/// The managed target directory is a symlink, so a script that canonicalizes a
+/// path under `OUT_DIR` writes the resolved spelling, which names the managed
+/// target rather than the checkout. Searching only for the spelling in the
+/// environment would call that output portable and restore it, still naming
+/// the checkout that produced it, into another.
+fn embedded_root_needles(
+    environment: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, BTreeSet<String>)> {
+    let mut roots = Vec::new();
+    for name in EMBEDDABLE_ROOTS {
+        let Some(value) = environment(name).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let mut needles = BTreeSet::new();
+        if let Ok(resolved) = std::fs::canonicalize(&value) {
+            needles.insert(resolved.to_string_lossy().into_owned());
+        }
+        needles.insert(value.to_string_lossy().into_owned());
+        roots.push((name, needles));
+    }
+    roots
+}
+
+/// The roots whose paths appear in the output tree, in a file or a symlink
+/// target, and whether `commit` appears there too. The roots are empty when
+/// the tree is portable to any location.
+fn embedded_roots(commit: Option<&str>) -> Result<(Vec<String>, bool)> {
+    let Some(out_dir) = std::env::var_os("OUT_DIR") else {
+        return Ok((vec!["OUT_DIR".into()], false));
+    };
+    let roots = embedded_root_needles(|name| std::env::var_os(name));
+    let root = PathBuf::from(&out_dir);
+    if !root.is_dir() {
+        return Ok((Vec::new(), false));
+    }
+    search_output_tree(&root, &roots, commit)
+}
+
+/// Search the tree at `root` for each root's spellings and for `commit`. A
+/// commit also counts in an entry's name, since a restore recreates the names
+/// a run chose; a root's path cannot fit in one name.
+fn search_output_tree(
+    root: &Path,
+    roots: &[(&'static str, BTreeSet<String>)],
+    commit: Option<&str>,
+) -> Result<(Vec<String>, bool)> {
+    let mut found = BTreeSet::new();
+    let mut found_commit = false;
+    let mut search = |haystack: &[u8]| {
+        if let Some(commit) = commit
+            && !found_commit
+        {
+            found_commit = embeds_commit(haystack, commit);
+        }
+        for (name, needles) in roots {
+            if !found.contains(name)
+                && needles
+                    .iter()
+                    .any(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
+            {
+                found.insert(*name);
+            }
+        }
+    };
+    let mut named_commit = false;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if let Some(commit) = commit
+                && !named_commit
+            {
+                named_commit = embeds_commit(entry.file_name().as_encoded_bytes(), commit);
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_symlink() {
+                let target = std::fs::read_link(entry.path())?;
+                search(target.to_string_lossy().as_bytes());
+            }
+        }
+    }
+    for path in walk_files(root)? {
+        search(&std::fs::read(path)?);
+    }
+    Ok((
+        found.into_iter().map(String::from).collect(),
+        found_commit || named_commit,
+    ))
+}
+
+/// The fewest leading characters of a commit id that count as naming it, the
+/// length `git rev-parse --short` starts from.
+const COMMIT_ABBREVIATION: usize = 7;
+
+/// Whether `haystack` names `commit`, in full or by an abbreviation of at
+/// least [`COMMIT_ABBREVIATION`] characters, in either case.
+///
+/// Any occurrence counts, whatever surrounds it: `git describe` puts a `g`
+/// before the abbreviation, and a format may run it into other text. Missing
+/// an embedded commit would replay a stale one, while a chance match only
+/// keys the result on the commit, so the search errs towards matching.
+fn embeds_commit(haystack: &[u8], commit: &str) -> bool {
+    let Some(prefix) = commit.get(..COMMIT_ABBREVIATION) else {
+        return false;
+    };
+    [prefix.to_ascii_lowercase(), prefix.to_ascii_uppercase()]
+        .iter()
+        .any(|needle| memchr::memmem::find(haystack, needle.as_bytes()).is_some())
+}
+
+/// The commit checked out where a build script runs, as `git rev-parse HEAD`
+/// in its working directory would report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckoutHead {
+    /// The commit id, or `None` outside a repository or on a branch with no
+    /// commit yet.
+    Read(Option<String>),
+    /// A commit that may be there but could not be read: mbx's own read of
+    /// git's files did not settle it, and `git` could not be run or failed
+    /// for a reason other than finding no repository or no commit. A script
+    /// may still read the commit another way, so its result is not stored.
+    Unreadable,
+}
+
+/// Read the commit checked out around the build script's working directory.
+///
+/// Git's own files answer for an ordinary checkout or linked worktree, at
+/// the cost of a few small reads. Anything they cannot settle, such as a
+/// reference format mbx does not read, is asked of `git`, which is what a
+/// script would run. So is a repository the environment relocates: the
+/// script inherits those variables, and its `git` follows them. When `git`
+/// cannot answer either, or `GIT_DIR` sends it past a checkout on disk to a
+/// place with no commit, the commit is [`CheckoutHead::Unreadable`].
+fn checkout_head() -> CheckoutHead {
+    let Ok(working_dir) = std::env::current_dir() else {
+        return CheckoutHead::Unreadable;
+    };
+    if GIT_LOCATION_ENV
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        let told = git_rev_parse_head(&working_dir);
+        let named = std::env::var_os("GIT_DIR").is_some_and(|value| !value.is_empty());
+        return if named {
+            head_where_git_dir_is_named(told, &working_dir)
+        } else {
+            told
+        };
+    }
+    let git_dir = match find_git_dir(&working_dir) {
+        Ok(git_dir) => git_dir,
+        Err(()) => return git_rev_parse_head(&working_dir),
+    };
+    let Some(git_dir) = git_dir else {
+        return CheckoutHead::Read(None);
+    };
+    match read_head_commit(&git_dir) {
+        Some(commit) => CheckoutHead::Read(Some(commit)),
+        None => git_rev_parse_head(&working_dir),
+    }
+}
+
+/// What `git` answered where `GIT_DIR` names the repository, set against the
+/// checkout on disk.
+///
+/// `GIT_DIR` keeps `git` from searching, so its finding no commit there says
+/// nothing of a checkout around `working_dir`. A script that reads git's
+/// files itself, or through a library that does not follow the variable,
+/// still reads that checkout's commit, so the commit is unknown.
+fn head_where_git_dir_is_named(told: CheckoutHead, working_dir: &Path) -> CheckoutHead {
+    if told == CheckoutHead::Read(None) && find_git_dir(working_dir) != Ok(None) {
+        CheckoutHead::Unreadable
+    } else {
+        told
+    }
+}
+
+/// The variables that move where `git` finds a repository or its references,
+/// past what [`find_git_dir`] and [`read_head_commit`] model.
+const GIT_LOCATION_ENV: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_WORK_TREE",
+];
+
+/// The git directory of the nearest checkout enclosing `start`: a `.git`
+/// directory, or the one a linked worktree's `.git` file points at. `Err`
+/// for a `.git` file that names none.
+fn find_git_dir(start: &Path) -> std::result::Result<Option<PathBuf>, ()> {
+    for directory in start.ancestors() {
+        let dot_git = directory.join(".git");
+        let Ok(metadata) = std::fs::metadata(&dot_git) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            return Ok(Some(dot_git));
+        }
+        let contents = std::fs::read_to_string(&dot_git).map_err(|_| ())?;
+        let target = contents
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+            .ok_or(())?;
+        return Ok(Some(directory.join(target)));
+    }
+    Ok(None)
+}
+
+/// The commit `git_dir`'s `HEAD` resolves to through loose or packed
+/// references, or `None` when these files do not settle it.
+fn read_head_commit(git_dir: &Path) -> Option<String> {
+    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(common) => git_dir.join(common.trim()),
+        Err(_) => git_dir.to_path_buf(),
+    };
+    let mut value = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    // Follow a short chain of symbolic references, as git does.
+    for _ in 0..5 {
+        let trimmed = value.trim();
+        let Some(name) = trimmed.strip_prefix("ref:").map(str::trim) else {
+            return is_commit_id(trimmed).then(|| trimmed.to_ascii_lowercase());
+        };
+        if !name.starts_with("refs/") || name.split('/').any(|part| part == "..") {
+            return None;
+        }
+        value = match std::fs::read_to_string(common_dir.join(name)) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return packed_reference(&common_dir, name);
+            }
+            Err(_) => return None,
+        };
+    }
+    None
+}
+
+/// The commit `packed-refs` records for `name`.
+fn packed_reference(common_dir: &Path, name: &str) -> Option<String> {
+    let packed = std::fs::read_to_string(common_dir.join("packed-refs")).ok()?;
+    packed.lines().find_map(|line| {
+        let (commit, reference) = line.split_once(' ')?;
+        (reference == name && is_commit_id(commit)).then(|| commit.to_ascii_lowercase())
+    })
+}
+
+/// A full SHA-1 or SHA-256 object id.
+fn is_commit_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Ask `git` for the commit, in the environment the script itself runs in.
+///
+/// There is no commit for a script to read when `git` finds no repository,
+/// or finds one whose `HEAD` names no commit. Every other failure leaves the
+/// commit unknown: `git` refusing a repository another user owns, or one
+/// whose format or configuration it rejects, does not stop a script that
+/// reads the repository through a library from finding the commit. So does
+/// failing to start `git` at all.
+fn git_rev_parse_head(working_dir: &Path) -> CheckoutHead {
+    let mut git = Command::new("git");
+    git.current_dir(working_dir);
+    rev_parse_head(git)
+}
+
+/// Run `git`, already given its working directory and environment, for the
+/// commit `HEAD` names.
+fn rev_parse_head(mut git: Command) -> CheckoutHead {
+    let output = git
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        // A failure is told apart by its message, which git translates.
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if is_commit_id(&commit) {
+                CheckoutHead::Read(Some(commit.to_ascii_lowercase()))
+            } else {
+                CheckoutHead::Unreadable
+            }
+        }
+        // `--verify --quiet` exits 1 in silence when the repository is there
+        // and `HEAD` resolves to nothing, as on a branch with no commit yet.
+        Ok(output) if output.status.code() == Some(1) => CheckoutHead::Read(None),
+        Ok(output) if git_found_no_repository(&output.stderr) => CheckoutHead::Read(None),
+        Ok(_) | Err(_) => CheckoutHead::Unreadable,
+    }
+}
+
+/// Whether `stderr` holds git's fatal error for finding no repository.
+///
+/// Git exits 128 for every fatal error, so only the message separates this
+/// one from the others. All of its forms start alike, whether git searched
+/// the parent directories, stopped at a filesystem boundary, or was given a
+/// `GIT_DIR` or a `.git` file naming a directory that is not a repository.
+/// Git before 2.17 capitalised the first word.
+fn git_found_no_repository(stderr: &[u8]) -> bool {
+    const NO_REPOSITORY: &[u8] = b"fatal: not a git repository";
+    stderr.split(|byte| *byte == b'\n').any(|line| {
+        line.get(..NO_REPOSITORY.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(NO_REPOSITORY))
+    })
+}
+
+fn walk_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn publish(action: &CacheDigest, action_bytes: &[u8], stdout: &[u8], stderr: &[u8]) -> Result<()> {
+    let out_dir = PathBuf::from(
+        std::env::var_os("OUT_DIR").ok_or_else(|| eyre::eyre!("build script has no OUT_DIR"))?,
+    );
+    let staging = staging_directory()?;
+    let mut blobs = Vec::new();
+    let root = store_directory(&out_dir, staging.path(), &mut blobs)?;
+    let mappings = build_script_mappings();
+    let stdout = stage_bytes(
+        staging.path(),
+        "stdout",
+        &normalize_output_text_with_aliases(stdout, &mappings),
+    )?;
+    let stderr = stage_bytes(
+        staging.path(),
+        "stderr",
+        &normalize_output_text_with_aliases(stderr, &mappings),
+    )?;
+    let action_blob = stage_bytes(staging.path(), "action", action_bytes)?;
+    let metadata = canonical_json(&Metadata {
+        kind: ADAPTER.into(),
+        version: 1,
+        stdout: stdout.0.clone(),
+        stderr: stderr.0.clone(),
+    })?;
+    let metadata = stage_bytes(staging.path(), "metadata", &metadata)?;
+    blobs.extend([stdout, stderr, action_blob, metadata.clone()]);
+    let mut requests = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (digest, source) in blobs {
+        if seen.insert(digest.clone()) {
+            // Copied, never linked: `OUT_DIR` files a later run of the
+            // script may write again in place, and staging files.
+            requests.push(AgentRequest::StoreBlob {
+                digest,
+                source,
+                link: false,
+            });
+        }
+    }
+    requests.push(AgentRequest::StoreActionResult {
+        result: RemoteActionResult {
+            action: action.clone(),
+            metadata: Some(metadata.0),
+            output_root: Some(root),
+            version: 1,
+        },
+    });
+    for response in session::request_agent(&requests)? {
+        match response {
+            AgentResponse::Stored { .. } | AgentResponse::ActionStored { .. } => {}
+            AgentResponse::Error { message } => bail!(message),
+            _ => bail!("cache agent returned an unexpected build-script store response"),
+        }
+    }
+    Ok(())
+}
+
+fn stage_bytes(directory: &Path, name: &str, bytes: &[u8]) -> Result<(CacheDigest, PathBuf)> {
+    let path = directory.join(name);
+    std::fs::write(&path, bytes)?;
+    Ok((CacheDigest::blake3(bytes), path))
+}
+
+fn store_directory(
+    directory: &Path,
+    staging: &Path,
+    blobs: &mut Vec<(CacheDigest, PathBuf)>,
+) -> Result<CacheDigest> {
+    let mut directories = Vec::new();
+    let mut files = Vec::new();
+    let mut symlinks = Vec::new();
+    let mut entries = std::fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| eyre::eyre!("OUT_DIR entry name is not UTF-8"))?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            let target = std::fs::read_link(path)?;
+            if target.is_absolute()
+                || target
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                bail!("OUT_DIR contains a symlink that may escape it");
+            }
+            symlinks.push(CacheSymlinkNode {
+                name,
+                mode: 0,
+                target: target.to_string_lossy().into_owned(),
+            });
+        } else if metadata.is_dir() {
+            directories.push(CacheDirectoryNode {
+                name,
+                mode: file_mode(&metadata),
+                digest: store_directory(&path, staging, blobs)?,
+            });
+        } else if metadata.is_file() {
+            let digest = CacheDigest::blake3_file(&path)?;
+            blobs.push((digest.clone(), path));
+            files.push(CacheFileNode {
+                name,
+                mode: file_mode(&metadata),
+                executable: is_executable(&metadata),
+                digest,
+            });
+        } else {
+            bail!("OUT_DIR contains an unsupported entry");
+        }
+    }
+    let bytes = canonical_json(&CacheDirectory {
+        directories,
+        files,
+        symlinks,
+        version: 1,
+    })?;
+    let name = format!("directory-{}", blobs.len());
+    let staged = stage_bytes(staging, &name, &bytes)?;
+    blobs.push(staged.clone());
+    Ok(staged.0)
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o111 != 0
+}
+#[cfg(not(unix))]
+fn is_executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn restore(action: &CacheDigest, action_bytes: &[u8]) -> Result<Option<Restored>> {
+    let responses = session::request_agent(&[AgentRequest::FindActionResult {
+        action: action.clone(),
+    }])?;
+    let result = match responses.into_iter().next() {
+        Some(AgentResponse::ActionResult {
+            result: Some(result),
+        }) => result,
+        Some(AgentResponse::ActionResult { result: None }) => return Ok(None),
+        Some(AgentResponse::Error { message }) => bail!(message),
+        _ => bail!("cache agent returned an unexpected build-script lookup response"),
+    };
+    if result.version != 1 || result.action != *action {
+        bail!("cached build-script result has an invalid identity");
+    }
+    let metadata_digest = result
+        .metadata
+        .ok_or_else(|| eyre::eyre!("cached build-script result has no metadata"))?;
+    let root = result
+        .output_root
+        .ok_or_else(|| eyre::eyre!("cached build-script result has no output tree"))?;
+    let roots = find_blobs(&[action.clone(), metadata_digest.clone()])?;
+    if read_verified_blob(&roots[0], action, "build-script action")? != action_bytes {
+        bail!("cached build-script action descriptor differs");
+    }
+    let metadata: Metadata =
+        read_canonical_blob(&roots[1], &metadata_digest, "build-script metadata")?;
+    if metadata.version != 1 || metadata.kind != ADAPTER {
+        bail!("cached build-script metadata is unsupported");
+    }
+    let streams = find_blobs(&[metadata.stdout.clone(), metadata.stderr.clone()])?;
+    let stdout = read_verified_blob(&streams[0], &metadata.stdout, "build-script stdout")?;
+    let stderr = read_verified_blob(&streams[1], &metadata.stderr, "build-script stderr")?;
+    let out_dir = PathBuf::from(
+        std::env::var_os("OUT_DIR").ok_or_else(|| eyre::eyre!("build script has no OUT_DIR"))?,
+    );
+    let mappings = build_script_mappings();
+    let stdout = denormalize_output_text(&stdout, &mappings);
+    // A result stored before such scripts were excluded names a link target
+    // that is gone. Decline before installing its tree, so the rerun starts
+    // from the OUT_DIR Cargo left rather than from stale cached files.
+    if output_links_outside_out_dir(&stdout) {
+        return Ok(None);
+    }
+    let stderr = denormalize_output_text(&stderr, &mappings);
+    let parent = out_dir
+        .parent()
+        .ok_or_else(|| eyre::eyre!("OUT_DIR has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let staged = tempfile::tempdir_in(parent)?;
+    let started = Instant::now();
+    let (files, bytes) = restore_directory(&root, staged.path())?;
+    if out_dir.exists() {
+        std::fs::remove_dir_all(&out_dir)?;
+    }
+    std::fs::rename(staged.path(), &out_dir)?;
+    let _ = staged.keep();
+    Ok(Some(Restored {
+        stats: RestoreStats {
+            duration_ns: started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX),
+            output_files: files,
+            output_bytes: bytes,
+            copied_output_files: files,
+            copied_output_bytes: bytes,
+            ..RestoreStats::default()
+        },
+        stdout,
+        stderr,
+    }))
+}
+
+/// Roots whose machine-specific spellings may appear in build-script state.
+fn build_script_mappings() -> Vec<PathMapping> {
+    build_script_mappings_with_env(|name| std::env::var_os(name).map(PathBuf::from))
+}
+
+/// The profile directory of a script's `OUT_DIR`, as the key names it.
+///
+/// An `OUT_DIR` outside Cargo's layout names no profile directory, so the key
+/// takes the whole directory instead, under every root but `OUT_DIR`'s own
+/// placeholder, which would hide it again.
+fn execution_profile(out_dir: &Path, mappings: &[PathMapping]) -> String {
+    match crate::cargo_layout::out_dir_profile(out_dir) {
+        Some(profile) => normalize_environment_value(&profile.to_string_lossy(), mappings),
+        None => {
+            let mappings = mappings
+                .iter()
+                .filter(|mapping| mapping.placeholder != "build_script_out_dir")
+                .cloned()
+                .collect::<Vec<_>>();
+            normalize_environment_value(&out_dir.to_string_lossy(), &mappings)
+        }
+    }
+}
+
+/// Construct build-script mappings from an injectable environment lookup.
+///
+/// There is deliberately no profile root: only the path keeps profiles apart.
+fn build_script_mappings_with_env(
+    environment: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<PathMapping> {
+    let mut mappings = Vec::new();
+    for (name, placeholder) in [
+        ("OUT_DIR", "build_script_out_dir"),
+        ("CARGO_MANIFEST_DIR", "build_script_manifest_dir"),
+        (session::WORKSPACE_ROOT_ENV, "workspace"),
+        (session::TARGET_DIR_ENV, "target"),
+    ] {
+        if let Some(root) = environment(name) {
+            mappings.push(PathMapping::new(root, placeholder));
+        }
+    }
+    let cargo_home = environment("CARGO_HOME").or_else(|| {
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .find_map(|name| environment(name).map(|home| home.join(".cargo")))
+    });
+    if let Some(cargo_home) = cargo_home {
+        mappings.push(PathMapping::new(
+            cargo_home.join("registry"),
+            "cargo_registry",
+        ));
+        mappings.push(PathMapping::new(cargo_home, "cargo_home"));
+    }
+    mappings
+}
+
+fn normalize_environment_value(value: &str, mappings: &[PathMapping]) -> String {
+    String::from_utf8(normalize_output_text_with_aliases(
+        value.as_bytes(),
+        mappings,
+    ))
+    .expect("normalizing UTF-8 paths preserves UTF-8")
+}
+
+/// Cargo-provided values that are implicit inputs to the build-script unit.
+/// Cargo reruns the script when these change even though scripts do not emit
+/// `rerun-if-env-changed` for them, so the execution key must do the same.
+fn cargo_environment(mappings: &[PathMapping]) -> BTreeMap<String, Option<String>> {
+    const FIXED: &[&str] = &[
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_MANIFEST_DIR",
+        "CARGO_MANIFEST_LINKS",
+        "CARGO_MANIFEST_PATH",
+        "DEBUG",
+        "HOST",
+        "NUM_JOBS",
+        "OPT_LEVEL",
+        "PROFILE",
+        "TARGET",
+    ];
+    let mut names = FIXED
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<BTreeSet<_>>();
+    names.extend(std::env::vars().filter_map(|(name, _)| {
+        ["CARGO_CFG_", "CARGO_FEATURE_", "CARGO_PKG_", "DEP_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            .then_some(name)
+    }));
+    names
+        .into_iter()
+        .map(|name| {
+            let value = std::env::var(&name)
+                .ok()
+                .map(|value| normalize_environment_value(&value, mappings));
+            (name, value)
+        })
+        .collect()
+}
+
+/// Copies run at once while restoring one OUT_DIR. Each copy is cheap on its
+/// own, but where an on-access scanner holds every new file it is the wait
+/// that dominates, and that overlaps.
+const MAX_RESTORE_COPIES: usize = 8;
+
+fn restore_directory(root: &CacheDigest, destination: &Path) -> Result<(u64, u64)> {
+    // Directory records are looked up one tree level at a time, and every
+    // file's contents together after that, so a wide OUT_DIR costs a few round
+    // trips rather than one per file.
+    let mut files = Vec::new();
+    let mut symlinks = Vec::new();
+    let mut level = vec![(root.clone(), destination.to_path_buf())];
+    while !level.is_empty() {
+        let digests = level
+            .iter()
+            .map(|(digest, _)| digest.clone())
+            .collect::<Vec<_>>();
+        let paths = find_blobs(&digests)?;
+        let mut next = Vec::new();
+        for ((digest, destination), path) in level.into_iter().zip(paths) {
+            let directory: CacheDirectory =
+                read_canonical_blob(&path, &digest, "build-script output directory")?;
+            if directory.version != 1 {
+                bail!("cached build-script output directory is unsupported");
+            }
+            std::fs::create_dir_all(&destination)?;
+            for node in directory.files {
+                validate_name(&node.name)?;
+                validate_file_mode(&node, node.executable)?;
+                let target = destination.join(&node.name);
+                files.push((node, target));
+            }
+            for node in directory.directories {
+                validate_name(&node.name)?;
+                next.push((node.digest, destination.join(node.name)));
+            }
+            for node in directory.symlinks {
+                validate_name(&node.name)?;
+                let target = Path::new(&node.target);
+                if target.is_absolute()
+                    || target
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir))
+                {
+                    bail!("cached build-script output has an unsafe symlink");
+                }
+                symlinks.push((node.target, destination.join(node.name)));
+            }
+        }
+        level = next;
+    }
+    let sources = find_blobs(
+        &files
+            .iter()
+            .map(|(node, _)| node.digest.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    copy_restored_files(&files, &sources)?;
+    for (target, link) in symlinks {
+        restore_symlink(&target, &link)?;
+    }
+    let bytes = files.iter().fold(0_u64, |bytes, (node, _)| {
+        bytes.saturating_add(node.digest.size)
+    });
+    Ok((files.len() as u64, bytes))
+}
+
+fn copy_restored_files(files: &[(CacheFileNode, PathBuf)], sources: &[PathBuf]) -> Result<()> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let copy = || -> Result<()> {
+        loop {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (Some((node, target)), Some(source)) = (files.get(index), sources.get(index))
+            else {
+                return Ok(());
+            };
+            if std::fs::copy(source, target)? != node.digest.size {
+                bail!("restored build-script output has the wrong size");
+            }
+            apply_file_mode(target, node.mode, node.executable)?;
+        }
+    };
+    let workers = files.len().min(MAX_RESTORE_COPIES);
+    if workers <= 1 {
+        return copy();
+    }
+    std::thread::scope(|scope| {
+        let handles = (0..workers).map(|_| scope.spawn(copy)).collect::<Vec<_>>();
+        handles.into_iter().try_for_each(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    })
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || Path::new(name).components().count() != 1 {
+        bail!("cached build-script output has an unsafe name");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_symlink(target: &str, link: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, link)?;
+    Ok(())
+}
+#[cfg(not(unix))]
+fn restore_symlink(_: &str, _: &Path) -> Result<()> {
+    bail!("cached OUT_DIR symlinks are unsupported on this platform")
+}
+
+// filetime deprecates these for std::fs::set_times, which needs Rust 1.99; the MSRV is 1.91.
+#[cfg(test)]
+#[allow(deprecated)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    /// The prediction payloads that clients of the current manifest
+    /// generation write. Released clients read only the first generation and
+    /// refuse a payload they do not know, warning for each compilation it
+    /// would have spared. When this fails because an adapter changed what it
+    /// writes, and a reader of the current generation would refuse the new
+    /// payload, bump `mbx_cache_core::TASK_MANIFEST_GENERATION` and update
+    /// this list; clients then publish to the new generation and still read
+    /// every older one.
+    #[test]
+    fn prediction_payload_versions_belong_to_the_current_manifest_generation() {
+        assert_eq!(
+            (
+                mbx_cache_core::TASK_MANIFEST_GENERATION,
+                mbx_cache_rustc::PREDICTION_VERSION,
+                mbx_cache_cc::PREDICTION_VERSION,
+                PREDICTION_VERSION,
+            ),
+            (2, 6, 2, 5),
+            "(manifest generation, rustc, cc, build-script)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_script_shims_pin_one_binary_per_profile_in_either_layout() {
+        for unit in [
+            "build/fixture-0123456789abcdef/build-script-build",
+            "build/fixture/0123456789abcdef/out/build_script_build",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let profile = directory.path().join("target/debug");
+            let executable = profile.join(unit);
+            std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            std::fs::write(&executable, b"compiled build script").unwrap();
+
+            install(&executable, &CacheDigest::blake3(b"action")).unwrap();
+
+            assert!(
+                profile.join(".mbx-build-script-shims").is_dir(),
+                "{unit} should pin mbx beside its profile"
+            );
+            let launcher = std::fs::read_to_string(&executable).unwrap();
+            let pinned = if let Some(path) = launcher
+                .strip_prefix("#!")
+                .filter(|path| !path.starts_with("/bin/sh\n"))
+            {
+                PathBuf::from(path.trim_end())
+            } else {
+                let relative = launcher
+                    .split("exec \"$(dirname \"$0\")/")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .unwrap();
+                executable.parent().unwrap().join(relative)
+            };
+            assert!(
+                pinned.is_file(),
+                "{unit} launcher should reach the pinned binary"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_script_launcher_runs_mbx_without_a_shell() {
+        // A short root with no whitespace, since a long or spaced `TMPDIR`
+        // correctly gets the shell launcher instead.
+        let directory = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let executable = directory
+            .path()
+            .join("target/debug/build/fixture-0123456789abcdef/build-script-build");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"compiled build script").unwrap();
+
+        install(&executable, &CacheDigest::blake3(b"action")).unwrap();
+
+        let launcher = std::fs::read_to_string(&executable).unwrap();
+        let interpreter = launcher.strip_prefix("#!").expect("a shebang launcher");
+        assert!(
+            !interpreter.contains("sh\n") && Path::new(interpreter.trim_end()).is_absolute(),
+            "launcher should name the pinned mbx directly: {launcher:?}"
+        );
+        assert!(launcher.len() <= SHEBANG_LIMIT + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_profile_gets_its_launchers_repaired() {
+        let directory = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let old = directory.path().join("old/debug");
+        let new = directory.path().join("new/debug");
+        let executable = old.join("build/fixture/0123456789abcdef/out/build_script_build");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"compiled build script").unwrap();
+        install(&executable, &CacheDigest::blake3(b"action")).unwrap();
+
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        crate::target_seed::repair_launchers(&new, true);
+
+        let launcher = std::fs::read_to_string(
+            new.join("build/fixture/0123456789abcdef/out/build_script_build"),
+        )
+        .unwrap();
+        let pinned = launcher.strip_prefix("#!").expect("a shebang launcher");
+        assert!(
+            Path::new(pinned.trim_end()).starts_with(&new)
+                && Path::new(pinned.trim_end()).is_file(),
+            "launcher should name the moved profile's pinned binary: {launcher:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_shebang_refuses_paths_the_kernel_would_split_or_truncate() {
+        assert!(absolute_shebang(Path::new("/tmp/target/debug/mbx")).is_some());
+        assert!(absolute_shebang(Path::new("/tmp/with space/mbx")).is_none());
+        let long = format!("/{}/mbx", "a".repeat(SHEBANG_LIMIT));
+        assert!(absolute_shebang(Path::new(&long)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeted_launcher_names_the_receiving_profiles_pinned_binary() {
+        let directory = tempfile::tempdir().unwrap();
+        let donor = directory.path().join("donor/debug");
+        let receiver = directory.path().join("receiver/debug");
+        let launcher = receiver.join("build/fixture/build-script-build");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(
+            &launcher,
+            format!("#!{}/.mbx-build-script-shims/0123/mbx\n", donor.display()),
+        )
+        .unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        crate::filetime_compat::set_file_mtime(
+            &launcher,
+            filetime::FileTime::from_system_time(modified),
+        )
+        .unwrap();
+
+        retarget_launcher(&launcher, &receiver, 3).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&launcher).unwrap(),
+            format!(
+                "#!{}/.mbx-build-script-shims/0123/mbx\n",
+                receiver.display()
+            )
+        );
+        assert_eq!(
+            std::fs::metadata(&launcher).unwrap().modified().unwrap(),
+            modified
+        );
+
+        // A receiving path too long for a shebang gets the relative launcher.
+        let long = directory
+            .path()
+            .join("a".repeat(SHEBANG_LIMIT))
+            .join("debug");
+        let launcher = long.join("build/fixture/hash/out/build_script_build");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(
+            &launcher,
+            format!("#!{}/.mbx-build-script-shims/0123/mbx\n", donor.display()),
+        )
+        .unwrap();
+
+        retarget_launcher(&launcher, &long, 5).unwrap();
+
+        let rewritten = std::fs::read_to_string(&launcher).unwrap();
+        assert!(rewritten.starts_with("#!/bin/sh\n"), "{rewritten}");
+        assert!(
+            rewritten.contains("/../../../../.mbx-build-script-shims/0123/mbx"),
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn build_script_shim_keeps_the_compiled_binary_mtime() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory
+            .path()
+            .join("target/debug/build/fixture/build-script-build");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"compiled build script").unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        crate::filetime_compat::set_file_mtime(
+            &executable,
+            filetime::FileTime::from_system_time(modified),
+        )
+        .unwrap();
+
+        install(&executable, &CacheDigest::blake3(b"action")).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&executable).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_eq!(
+            std::fs::metadata(session::build_script_real_path(&executable))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
+    }
+
+    #[test]
+    fn directives_are_deduplicated_and_both_cargo_spellings_are_accepted() {
+        let parsed = parse_prediction(b"cargo:rerun-if-changed=src/a.h\ncargo::rerun-if-changed=src/a.h\ncargo:rerun-if-env-changed=MODE\n", b"", None).unwrap().unwrap();
+        assert!(!parsed.default_package);
+        assert_eq!(parsed.inputs, ["src/a.h"]);
+        assert_eq!(parsed.environment, ["MODE"]);
+        let encoded = String::from_utf8(canonical_json(&parsed).unwrap()).unwrap();
+        assert_eq!(decode_prediction(&encoded).unwrap(), parsed);
+    }
+
+    #[test]
+    fn packages_without_build_scripts_ignore_an_inherited_out_dir() {
+        let package = tempfile::tempdir().unwrap();
+        let manifest = package.path().join("Cargo.toml");
+        let out_dir = package.path().join("foreign/out");
+        for declaration in ["", "build = false\n"] {
+            std::fs::write(
+                &manifest,
+                format!("[package]\nname = \"fixture\"\n{declaration}"),
+            )
+            .unwrap();
+            assert!(
+                CompilationInputs::for_package(&out_dir, package.path())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"fixture\"\nbuild = \"builder/main.rs\"\n",
+        )
+        .unwrap();
+        assert!(CompilationInputs::for_package(&out_dir, package.path()).is_err());
+    }
+
+    #[test]
+    fn compilation_inputs_read_both_cargo_layouts_and_verify_directory_changes() {
+        for output_name in ["output", "run/stdout"] {
+            let package = tempfile::tempdir().unwrap();
+            let out_dir = package.path().join("target/debug/build/fixture/out");
+            let output = out_dir.parent().unwrap().join(output_name);
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+            std::fs::write(&output, "cargo::rerun-if-changed=data\n").unwrap();
+            let snapshot = || CompilationInputs::read(&out_dir, package.path()).unwrap();
+            let missing = snapshot();
+            missing.verify().unwrap();
+            std::fs::create_dir(package.path().join("data")).unwrap();
+            let error = missing.verify().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<mbx_cache_rustc::BypassReason>(),
+                Some(&mbx_cache_rustc::BypassReason::BuildScriptInputsChanged(
+                    output.clone()
+                ))
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "build-script inputs changed during compilation (declarations: {})",
+                    output.display()
+                )
+            );
+            let empty = snapshot();
+            assert_ne!(missing.input.digest, empty.input.digest);
+            std::fs::write(package.path().join("data/new.txt"), "new").unwrap();
+            let populated = snapshot();
+            assert_ne!(empty.input.digest, populated.input.digest);
+            std::fs::write(
+                &output,
+                "cargo:rerun-if-changed=data\ncargo::rerun-if-changed=data\n",
+            )
+            .unwrap();
+            assert_eq!(populated.input.digest, snapshot().input.digest);
+            std::fs::write(&output, "cargo::rerun-if-changed=\n").unwrap();
+            assert!(CompilationInputs::read(&out_dir, package.path()).is_err());
+            std::fs::remove_file(&output).unwrap();
+            // A script probing `$RUSTC` runs before Cargo records its output,
+            // which is an expected bypass rather than a failed read.
+            let error = CompilationInputs::read(&out_dir, package.path())
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.downcast_ref::<mbx_cache_rustc::BypassReason>(),
+                Some(
+                    &mbx_cache_rustc::BypassReason::BuildScriptDeclarationsPending(output.clone())
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_through_a_file_is_absent_but_not_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("file"), "").unwrap();
+        let state = |path: &str| input_state(&directory.path().join(path), &[]).unwrap();
+        assert_eq!(state("file/child"), InputState::BlockedByFile);
+        assert_eq!(state("absent/child"), InputState::Missing);
+        // Windows reports both as not found, so the ancestor decides.
+        assert!(runs_through_a_file(
+            &directory.path().join("file/child/more")
+        ));
+        assert!(!runs_through_a_file(&directory.path().join("absent/child")));
+    }
+
+    /// Unavailable watches cannot form keys, including predictions recorded by
+    /// versions which cached an ordinary missing path as a stable input.
+    #[cfg(unix)]
+    #[test]
+    fn an_unavailable_watch_cannot_form_an_execution_key() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(directory.path().join("plain"), "").unwrap();
+        std::os::unix::fs::symlink(".git/HEAD", directory.path().join("head")).unwrap();
+        std::os::unix::fs::symlink("absent", directory.path().join("dangling")).unwrap();
+        let cacheable = |name: &str| {
+            build_action(
+                &CacheDigest::blake3(b"script"),
+                &Prediction {
+                    default_package: false,
+                    embedded_roots: Vec::new(),
+                    environment: Vec::new(),
+                    head: false,
+                    inputs: vec![directory.path().join(name).to_string_lossy().into_owned()],
+                    portable_out_dir: true,
+                    version: 3,
+                },
+                &CheckoutHead::Read(None),
+            )
+            .unwrap()
+            .is_some()
+        };
+        assert!(!cacheable("head"));
+        assert!(!cacheable(".git/HEAD"));
+        assert!(cacheable("plain"));
+        assert!(!cacheable("absent"));
+        assert!(!cacheable("dangling"));
+    }
+
+    #[test]
+    fn a_declaration_through_a_file_keeps_compilations_uncached() {
+        let package = tempfile::tempdir().unwrap();
+        let out_dir = package.path().join("target/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        // As `.git/HEAD` reads in a linked worktree, where `.git` is a file.
+        std::fs::write(package.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(
+            out_dir.parent().unwrap().join("output"),
+            "cargo::rerun-if-changed=.git/HEAD\n",
+        )
+        .unwrap();
+        let error = CompilationInputs::read(&out_dir, package.path())
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("build-script input runs through a file: .git/HEAD"),
+            "{error:#}"
+        );
+    }
+
+    /// The implicit package input reaches such a path through a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn a_package_link_through_a_file_keeps_compilations_uncached() {
+        let package = tempfile::tempdir().unwrap();
+        let out_dir = package.path().join("target/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(package.path().join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::os::unix::fs::symlink(".git/HEAD", package.path().join("head")).unwrap();
+        std::fs::write(out_dir.parent().unwrap().join("output"), "").unwrap();
+        let error = CompilationInputs::read(&out_dir, package.path())
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("build-script input runs through a file"),
+            "{error:#}"
+        );
+    }
+
+    /// Git metadata anywhere in a declared tree makes the result belong to one
+    /// checkout: a nested repository, a bare layout, or a worktree's or
+    /// submodule's `.git` file. A lone `HEAD` does not.
+    #[test]
+    fn a_tree_holds_git_metadata_by_a_git_directory_or_its_layout() {
+        let holds = |build: &dyn Fn(&Path)| {
+            let directory = tempfile::tempdir().unwrap();
+            build(directory.path());
+            InputTree::read(directory.path(), &[], &[], &[], 0)
+                .unwrap()
+                .holds_git_metadata()
+        };
+        assert!(holds(&|root| std::fs::create_dir_all(
+            root.join("vendor/nested/.git")
+        )
+        .unwrap()));
+        assert!(holds(&|root| {
+            let bare = root.join("repository");
+            std::fs::create_dir_all(bare.join("objects")).unwrap();
+            std::fs::create_dir_all(bare.join("refs")).unwrap();
+            std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }));
+        assert!(holds(&|root| std::fs::write(
+            root.join(".git"),
+            "gitdir: elsewhere\n"
+        )
+        .unwrap()));
+        assert!(!holds(&|root| {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("HEAD"), "not a repository\n").unwrap();
+        }));
+    }
+
+    #[test]
+    fn unreadable_declarations_stay_a_failed_read() {
+        let package = tempfile::tempdir().unwrap();
+        let out_dir = package.path().join("target/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        // A directory where the record belongs is a read failure, not a
+        // record Cargo has yet to write.
+        std::fs::create_dir(out_dir.parent().unwrap().join("output")).unwrap();
+        let error = CompilationInputs::read(&out_dir, package.path())
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .downcast_ref::<mbx_cache_rustc::BypassReason>()
+                .is_none()
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("failed to read Cargo's build-script declarations")
+        );
+    }
+
+    fn declare_out_dir_dependency(root: &Path) -> PathBuf {
+        let out_dir = root.join("target/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(
+            out_dir.parent().unwrap().join("output"),
+            "cargo::rerun-if-env-changed=OUT_DIR\n",
+        )
+        .unwrap();
+        out_dir
+    }
+
+    #[test]
+    fn a_declared_out_dir_dependency_survives_the_shim_replacing_the_variable() {
+        // Replacing OUT_DIR is process-wide, so it happens in a child process.
+        const CHILD_ENV: &str = "MBX_TEST_DECLARED_OUT_DIR_REPLACED";
+        const NAME: &str = "build_script::tests::a_declared_out_dir_dependency_survives_the_shim_replacing_the_variable";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let package = tempfile::tempdir().unwrap();
+        let out_dir = declare_out_dir_dependency(package.path());
+        let inputs = CompilationInputs::read(&out_dir, package.path()).unwrap();
+        // The shim moves OUT_DIR to a stable copy after the key is taken.
+        unsafe { std::env::set_var("OUT_DIR", package.path().join("stable")) };
+        inputs.verify().unwrap();
+    }
+
+    #[test]
+    fn a_declared_out_dir_dependency_keys_checkouts_alike() {
+        let digests = [(); 2].map(|()| {
+            let package = tempfile::tempdir().unwrap();
+            let out_dir = declare_out_dir_dependency(package.path());
+            CompilationInputs::read(&out_dir, package.path())
+                .unwrap()
+                .input
+                .digest
+        });
+        assert_eq!(digests[0], digests[1]);
+    }
+
+    #[test]
+    fn compilation_inputs_bypass_watches_that_overlap_compiler_outputs() {
+        let package = tempfile::tempdir().unwrap();
+        let out_dir = package.path().join("artifacts/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let output = out_dir.parent().unwrap().join("output");
+        for watch in [
+            ".",
+            "artifacts",
+            "artifacts/debug",
+            "artifacts/../artifacts",
+            "artifacts/debug/build/fixture/out",
+        ] {
+            std::fs::write(&output, format!("cargo::rerun-if-changed={watch}\n")).unwrap();
+            let error = CompilationInputs::read(&out_dir, package.path())
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("overlaps compiler outputs"),
+                "{error:#}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let data = package.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            std::os::unix::fs::symlink("../artifacts/debug", data.join("outputs")).unwrap();
+            std::fs::write(&output, "cargo::rerun-if-changed=data\n").unwrap();
+            assert!(CompilationInputs::read(&out_dir, package.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn compilation_inputs_batch_shared_digests_and_verify_without_the_ledger() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Ledger {
+            entries: Mutex<BTreeMap<FileIdentity, CacheDigest>>,
+            requests: Mutex<Vec<usize>>,
+            misses: Mutex<usize>,
+        }
+        impl FileDigestCache for Ledger {
+            fn find(
+                &self,
+                scope: FileDigestScope,
+                files: &[FileIdentity],
+            ) -> Vec<Option<CacheDigest>> {
+                assert_eq!(scope, FileDigestScope::Content);
+                self.requests.lock().unwrap().push(files.len());
+                let entries = self.entries.lock().unwrap();
+                files
+                    .iter()
+                    .map(|file| {
+                        let digest = entries.get(file).cloned();
+                        if digest.is_none() {
+                            *self.misses.lock().unwrap() += 1;
+                        }
+                        digest
+                    })
+                    .collect()
+            }
+
+            fn record(&self, scope: FileDigestScope, entries: Vec<RecordedFileDigest>) {
+                assert_eq!(scope, FileDigestScope::Content);
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .extend(entries.into_iter().map(|entry| (entry.file, entry.digest)));
+            }
+        }
+
+        let package = tempfile::tempdir().unwrap();
+        let out_dir = package.path().join("target/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(
+            out_dir.parent().unwrap().join("output"),
+            "cargo::rerun-if-changed=data\n",
+        )
+        .unwrap();
+        let data = package.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("a.txt"), "first").unwrap();
+        std::fs::write(data.join("b.txt"), "second").unwrap();
+        // Digests of files written this moment are withheld from reuse.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let ledger = Ledger::default();
+        let first = CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger).unwrap();
+        let second = CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger).unwrap();
+        assert_eq!(first.input.digest, second.input.digest);
+        assert_eq!(*ledger.requests.lock().unwrap(), [2, 2]);
+        assert_eq!(
+            *ledger.misses.lock().unwrap(),
+            2,
+            "unchanged targets reuse both content digests"
+        );
+        first.verify().unwrap();
+        assert_eq!(
+            *ledger.requests.lock().unwrap(),
+            [2, 2],
+            "verification must not consult the ledger"
+        );
+        std::fs::write(data.join("a.txt"), "other").unwrap();
+        assert!(first.verify().is_err());
+        let changed =
+            CompilationInputs::read_with_cache(&out_dir, package.path(), &ledger).unwrap();
+        assert_ne!(first.input.digest, changed.input.digest);
+        assert_eq!(
+            *ledger.misses.lock().unwrap(),
+            3,
+            "only the edited file needs a new digest"
+        );
+    }
+
+    #[test]
+    fn compilation_inputs_use_the_default_package_tree_without_target_outputs() {
+        let package = tempfile::tempdir().unwrap();
+        let out_dir = package.path().join("target/debug/build/fixture/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.parent().unwrap().join("output"), "").unwrap();
+        let before = CompilationInputs::read(&out_dir, package.path()).unwrap();
+        std::fs::write(out_dir.join("generated.rs"), "generated").unwrap();
+        before.verify().unwrap();
+        std::fs::write(package.path().join("new.txt"), "source").unwrap();
+        assert!(before.verify().is_err());
+    }
+
+    #[test]
+    fn no_declared_inputs_use_cargos_package_default() {
+        let parsed = parse_prediction(b"cargo:rustc-cfg=hello\n", b"", None)
+            .unwrap()
+            .unwrap();
+        assert!(parsed.default_package);
+        assert_eq!(parsed.inputs, ["${build_script_manifest_dir}"]);
+    }
+
+    #[test]
+    fn build_script_mappings_use_the_default_cargo_home() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let mappings = build_script_mappings_with_env(|name| match name {
+            "HOME" => Some(home.clone()),
+            _ => None,
+        });
+        let registry_input = home
+            .join(".cargo")
+            .join("registry")
+            .join("src")
+            .join("index")
+            .join("widget-1.0.0")
+            .join("src")
+            .join("lib.rs");
+        let registry_key = PathBuf::from("${cargo_registry}")
+            .join("src")
+            .join("index")
+            .join("widget-1.0.0")
+            .join("src")
+            .join("lib.rs");
+
+        assert_eq!(
+            normalize_environment_value(&registry_input.to_string_lossy(), &mappings),
+            registry_key.to_string_lossy()
+        );
+        let cargo_bin = home.join(".cargo").join("bin");
+        assert_eq!(
+            normalize_environment_value(&cargo_bin.to_string_lossy(), &mappings),
+            PathBuf::from("${cargo_home}").join("bin").to_string_lossy()
+        );
+    }
+
+    /// A script can read the profile's name out of its `OUT_DIR` and emit it,
+    /// so profiles that compile the script identically run it under different
+    /// keys.
+    #[test]
+    fn build_script_runs_stay_apart_between_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let profile_of = |out_dir: &Path| {
+            let mappings = build_script_mappings_with_env(|name| match name {
+                "OUT_DIR" => Some(out_dir.to_path_buf()),
+                session::TARGET_DIR_ENV => Some(target.clone()),
+                _ => None,
+            });
+            execution_profile(out_dir, &mappings)
+        };
+        let sep = std::path::MAIN_SEPARATOR;
+        for unit in ["build/app-0def/out", "build/app/0123456789abcdef/out"] {
+            let debug = profile_of(&target.join("debug").join(unit));
+            assert_eq!(debug, format!("${{target}}{sep}debug"));
+            assert_ne!(debug, profile_of(&target.join("alt").join(unit)));
+        }
+        // Outside Cargo's layout the whole directory tells the runs apart.
+        assert_ne!(
+            profile_of(&target.join("debug/generated")),
+            profile_of(&target.join("alt/generated"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_target_link_searches_outside_out_dir_are_not_cached() {
+        let directory = tempfile::tempdir().unwrap();
+        let managed = directory.path().join("managed");
+        std::fs::create_dir_all(managed.join("gn_out/obj")).unwrap();
+        let target = directory.path().join("target");
+        std::os::unix::fs::symlink(&managed, &target).unwrap();
+        let mappings = [PathMapping::new(&target, "target")];
+        let resolved = target.join("gn_out/obj").canonicalize().unwrap();
+        let stdout = format!("cargo:rustc-link-search=native={}\n", resolved.display());
+
+        assert!(
+            parse_prediction_with_mappings(&stdout, &mappings, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_root_needles_include_the_resolved_spelling() {
+        let directory = tempfile::tempdir().unwrap();
+        let managed = std::fs::canonicalize(directory.path())
+            .unwrap()
+            .join("managed");
+        std::fs::create_dir_all(managed.join("out")).unwrap();
+        let link = directory.path().join("target");
+        std::os::unix::fs::symlink(&managed, &link).unwrap();
+        let out_dir = link.join("out");
+
+        let roots = embedded_root_needles(|name| {
+            (name == "OUT_DIR").then(|| out_dir.clone().into_os_string())
+        });
+        let [("OUT_DIR", needles)] = roots.as_slice() else {
+            panic!("expected only OUT_DIR, got {roots:?}");
+        };
+
+        assert!(needles.contains(&out_dir.to_string_lossy().into_owned()));
+        assert!(needles.contains(&managed.join("out").to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn version_one_predictions_remain_usable() {
+        let payload =
+            r#"{"environment":["MODE"],"inputs":["input.h"],"portable_out_dir":true,"version":1}"#;
+        let parsed = decode_prediction(payload).unwrap();
+        assert!(!parsed.default_package);
+        assert_eq!(parsed.inputs, ["input.h"]);
+        assert_eq!(parsed.environment, ["MODE"]);
+        assert_eq!(
+            prediction_payload(&parsed).unwrap(),
+            payload,
+            "a restored v1 prediction must remain decodable after it is recorded again"
+        );
+        assert!(
+            decode_prediction(
+                r#"{"environment":[],"inputs":["input.h"],"portable_out_dir":true,"version":2}"#
+            )
+            .is_err(),
+            "version 2 must carry its default-package mode"
+        );
+    }
+
+    #[test]
+    fn predictions_judged_before_resolved_paths_are_not_trusted() {
+        let payload = |portable: bool, version: u8| {
+            format!(
+                r#"{{"default_package":false,"environment":[],"inputs":["input.h"],"portable_out_dir":{portable},"version":{version}}}"#
+            )
+        };
+        let stale = decode_prediction(&payload(true, 2)).unwrap();
+        assert!(prediction_predates_resolved_paths(&stale));
+        let conservative = decode_prediction(&payload(false, 2)).unwrap();
+        assert!(!prediction_predates_resolved_paths(&conservative));
+        let current = decode_prediction(&payload(true, 3)).unwrap();
+        assert!(!prediction_predates_resolved_paths(&current));
+    }
+
+    #[test]
+    fn version_four_predictions_name_their_embedded_roots() {
+        let payload = |portable: bool, roots: &str| {
+            format!(
+                r#"{{"default_package":false,{roots}"environment":[],"inputs":["input.h"],"portable_out_dir":{portable},"version":4}}"#
+            )
+        };
+        let embedded = payload(false, r#""embedded_roots":["CARGO_HOME"],"#);
+        let parsed = decode_prediction(&embedded).unwrap();
+        assert_eq!(parsed.embedded_roots, ["CARGO_HOME"]);
+        assert_eq!(prediction_payload(&parsed).unwrap(), embedded);
+        assert!(decode_prediction(&payload(true, "")).is_ok());
+        // The verdict and the roots must agree, and only known roots count.
+        assert!(decode_prediction(&payload(false, "")).is_err());
+        assert!(decode_prediction(&payload(true, r#""embedded_roots":["CARGO_HOME"],"#)).is_err());
+        assert!(decode_prediction(&payload(false, r#""embedded_roots":["HOME"],"#)).is_err());
+        // Earlier versions never named roots.
+        assert!(
+            decode_prediction(
+                r#"{"default_package":false,"embedded_roots":["CARGO_HOME"],"environment":[],"inputs":["input.h"],"portable_out_dir":false,"version":3}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn version_five_predictions_say_whether_the_key_names_the_commit() {
+        let payload = |head: &str, version: u8| {
+            format!(
+                r#"{{"default_package":false,"environment":[],{head}"inputs":["input.h"],"portable_out_dir":true,"version":{version}}}"#
+            )
+        };
+        let keyed = payload(r#""head":true,"#, 5);
+        let parsed = decode_prediction(&keyed).unwrap();
+        assert!(parsed.head);
+        assert_eq!(prediction_payload(&parsed).unwrap(), keyed);
+        assert!(!decode_prediction(&payload("", 5)).unwrap().head);
+        // Earlier versions never looked for the commit.
+        assert!(decode_prediction(&payload(r#""head":true,"#, 4)).is_err());
+
+        // Nor can their verdicts be trusted where a commit is checked out.
+        let commit = CheckoutHead::Read(Some("a".repeat(40)));
+        let none = CheckoutHead::Read(None);
+        let old = decode_prediction(&payload("", 4)).unwrap();
+        assert!(prediction_predates_commit_check(&old, &commit));
+        assert!(prediction_predates_commit_check(
+            &old,
+            &CheckoutHead::Unreadable
+        ));
+        assert!(!prediction_predates_commit_check(&old, &none));
+        let current = decode_prediction(&payload("", 5)).unwrap();
+        assert!(!prediction_predates_commit_check(&current, &commit));
+    }
+
+    #[test]
+    fn a_commit_is_found_in_full_or_abbreviated_in_either_case() {
+        let commit = "abc1234def5678abc1234def5678abc1234def56";
+        for text in [
+            format!("cargo:rustc-env=GIT_HASH={commit}"),
+            "const SHORT: &str = \"abc1234\";".to_owned(),
+            "v1.2.3-4-gabc1234def-dirty".to_owned(),
+            "ABC1234DEF5678".to_owned(),
+        ] {
+            assert!(embeds_commit(text.as_bytes(), commit), "{text}");
+        }
+        for text in ["abc123", "bc1234def5678", "abc1235", ""] {
+            assert!(!embeds_commit(text.as_bytes(), commit), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_commit_in_an_output_entry_s_name_counts_as_embedded() {
+        let commit = "abc1234def5678abc1234def5678abc1234def56";
+        let constant = |root: &Path, relative: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "constant\n").unwrap();
+        };
+        let searched = |root: &Path| search_output_tree(root, &[], Some(commit)).unwrap().1;
+
+        let plain = tempfile::tempdir().unwrap();
+        constant(plain.path(), "nested/stamp.json");
+        assert!(!searched(plain.path()));
+
+        let file = tempfile::tempdir().unwrap();
+        constant(file.path(), "abc1234def.json");
+        assert!(searched(file.path()));
+
+        let directory = tempfile::tempdir().unwrap();
+        constant(directory.path(), "abc1234/stamp.json");
+        assert!(searched(directory.path()));
+    }
+
+    #[test]
+    fn the_checked_out_commit_is_read_from_git_s_files() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let other = "89abcdef0123456789abcdef0123456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let git_dir = root.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+
+        // A detached checkout, as CI makes.
+        std::fs::write(git_dir.join("HEAD"), format!("{commit}\n")).unwrap();
+        assert_eq!(read_head_commit(&git_dir).as_deref(), Some(commit));
+
+        // A branch, loose and then packed.
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(read_head_commit(&git_dir), None, "an unborn branch");
+        std::fs::write(
+            git_dir.join("packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled sorted\n{other} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert_eq!(read_head_commit(&git_dir).as_deref(), Some(other));
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).unwrap();
+        assert_eq!(read_head_commit(&git_dir).as_deref(), Some(commit));
+
+        // A linked worktree: `.git` is a file naming its own git directory,
+        // whose branches live in the common directory.
+        let worktree_git = git_dir.join("worktrees/linked");
+        std::fs::create_dir_all(&worktree_git).unwrap();
+        std::fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(worktree_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let linked = root.path().join("linked/package");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(
+            root.path().join("linked/.git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+        let found = find_git_dir(&linked).unwrap().unwrap();
+        assert_eq!(found, worktree_git);
+        assert_eq!(read_head_commit(&found).as_deref(), Some(commit));
+
+        // A nested package finds the checkout above it, and a `.git` file
+        // naming nothing is not read as a checkout.
+        let nested = root.path().join("crates/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(find_git_dir(&nested).unwrap(), Some(git_dir.clone()));
+        std::fs::write(root.path().join("linked/.git"), "nonsense\n").unwrap();
+        assert!(find_git_dir(&linked).is_err());
+        let outside = tempfile::tempdir().unwrap();
+        // A temporary directory is not normally inside a checkout; only
+        // check the answer when it is not.
+        if !outside
+            .path()
+            .ancestors()
+            .any(|path| path.join(".git").exists())
+        {
+            assert_eq!(find_git_dir(outside.path()).unwrap(), None);
+        }
+    }
+
+    /// `git` run in `directory` under `root`, seeing no repository above
+    /// `root`, none the test process was pointed at, and no configuration
+    /// but the repository's own.
+    fn fixture_git(root: &Path, directory: &Path) -> Command {
+        let configuration = root.join("gitconfig");
+        std::fs::write(&configuration, "").unwrap();
+        let mut git = Command::new("git");
+        git.current_dir(directory);
+        for name in GIT_LOCATION_ENV {
+            git.env_remove(name);
+        }
+        git.env("GIT_CEILING_DIRECTORIES", root)
+            .env("GIT_CONFIG_GLOBAL", configuration)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "0")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+        git
+    }
+
+    /// Run `git` in a fixture and return what it printed.
+    fn run_fixture_git(root: &Path, directory: &Path, arguments: &[&str]) -> String {
+        let output = fixture_git(root, directory)
+            .args([
+                "-c",
+                "user.name=mbx",
+                "-c",
+                "user.email=mbx@example.invalid",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A repository under `root` with one commit, and that commit's id.
+    fn committed_repository(root: &Path, name: &str) -> (PathBuf, String) {
+        let repository = root.join(name);
+        std::fs::create_dir(&repository).unwrap();
+        run_fixture_git(root, &repository, &["init", "--quiet"]);
+        run_fixture_git(
+            root,
+            &repository,
+            &["commit", "--quiet", "--allow-empty", "--message", "first"],
+        );
+        let commit = run_fixture_git(root, &repository, &["rev-parse", "HEAD"]);
+        (repository, commit)
+    }
+
+    #[test]
+    fn git_finding_no_repository_or_no_commit_reads_as_no_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &plain)),
+            CheckoutHead::Read(None),
+            "no repository"
+        );
+
+        let mut relocated = fixture_git(root, &plain);
+        relocated.env("GIT_DIR", root.join("missing"));
+        assert_eq!(
+            rev_parse_head(relocated),
+            CheckoutHead::Read(None),
+            "a GIT_DIR that is not a repository"
+        );
+
+        let unborn = root.join("unborn");
+        std::fs::create_dir(&unborn).unwrap();
+        run_fixture_git(root, &unborn, &["init", "--quiet"]);
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &unborn)),
+            CheckoutHead::Read(None),
+            "a branch with no commit yet"
+        );
+
+        let (repository, commit) = committed_repository(root, "committed");
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &repository)),
+            CheckoutHead::Read(Some(commit))
+        );
+    }
+
+    /// `GIT_DIR` naming a place with no commit does not hide a checkout on
+    /// disk from a script that reads git's files itself.
+    #[test]
+    fn a_git_dir_without_a_commit_does_not_speak_for_a_checkout_on_disk() {
+        let commit = CheckoutHead::Read(Some("a".repeat(40)));
+        let none = CheckoutHead::Read(None);
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("checkout/crates/package");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir(root.path().join("checkout/.git")).unwrap();
+        assert_eq!(
+            head_where_git_dir_is_named(none.clone(), &package),
+            CheckoutHead::Unreadable
+        );
+        assert_eq!(
+            head_where_git_dir_is_named(commit.clone(), &package),
+            commit
+        );
+        assert_eq!(
+            head_where_git_dir_is_named(CheckoutHead::Unreadable, &package),
+            CheckoutHead::Unreadable
+        );
+
+        // With no checkout on disk there is no commit for anything to read.
+        // A temporary directory is not normally inside one; only check the
+        // answer when it is not.
+        let outside = tempfile::tempdir().unwrap();
+        if !outside
+            .path()
+            .ancestors()
+            .any(|path| path.join(".git").exists())
+        {
+            assert_eq!(
+                head_where_git_dir_is_named(none.clone(), outside.path()),
+                none
+            );
+        }
+    }
+
+    /// A script reading the repository through a library is not bound by
+    /// what stops `git`, so these failures must not read as "no commit".
+    #[test]
+    fn git_failing_on_a_repository_leaves_the_commit_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+
+        // The refusal `safe.directory` lifts, as in a container that mounts
+        // a checkout made by another user. Git 2.35.3 and later have the
+        // switch that stands in for the other user.
+        let (owned_by_another, _) = committed_repository(root, "owned-by-another");
+        let mut git = fixture_git(root, &owned_by_another);
+        git.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        assert_eq!(
+            rev_parse_head(git),
+            CheckoutHead::Unreadable,
+            "a repository git treats as another user's"
+        );
+
+        let (unsupported, _) = committed_repository(root, "unsupported");
+        run_fixture_git(
+            root,
+            &unsupported,
+            &["config", "core.repositoryformatversion", "99"],
+        );
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &unsupported)),
+            CheckoutHead::Unreadable,
+            "a repository format git does not support"
+        );
+
+        let (misconfigured, _) = committed_repository(root, "misconfigured");
+        std::fs::write(misconfigured.join(".git/config"), "[core\n").unwrap();
+        assert_eq!(
+            rev_parse_head(fixture_git(root, &misconfigured)),
+            CheckoutHead::Unreadable,
+            "a repository whose configuration git cannot parse"
+        );
+
+        let mut missing = Command::new(root.join("no-such-git"));
+        missing.current_dir(root);
+        assert_eq!(
+            rev_parse_head(missing),
+            CheckoutHead::Unreadable,
+            "git cannot be started"
+        );
+    }
+
+    #[test]
+    fn only_git_s_no_repository_error_is_recognised() {
+        for no_repository in [
+            "fatal: not a git repository (or any of the parent directories): .git\n",
+            "fatal: not a git repository: '/work/missing'\n",
+            "fatal: not a git repository: /work/missing\n",
+            "fatal: not a git repository (or any parent up to mount point /)\n\
+             Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n",
+            // Git before 2.17.
+            "fatal: Not a git repository (or any of the parent directories): .git\n",
+            "warning: unable to access '/root/.gitconfig': Permission denied\n\
+             fatal: not a git repository (or any of the parent directories): .git\r\n",
+        ] {
+            assert!(
+                git_found_no_repository(no_repository.as_bytes()),
+                "{no_repository}"
+            );
+        }
+        for other in [
+            "",
+            "fatal: detected dubious ownership in repository at '/work'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory /work\n",
+            // Git 2.35.2 to 2.37.
+            "fatal: unsafe repository ('/work' is owned by someone else)\n",
+            "fatal: cannot use bare repository '/work' (safe.bareRepository is 'explicit')\n",
+            "fatal: Expected git repo version <= 1, found 99\n",
+            "fatal: bad config line 1 in file .git/config\n",
+            "fatal: detected dubious ownership in repository at '/not a git repository'\n",
+        ] {
+            assert!(!git_found_no_repository(other.as_bytes()), "{other}");
+        }
+    }
+
+    #[test]
+    fn cargos_package_default_excludes_generated_and_vcs_trees() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("input"), "same").unwrap();
+        std::fs::create_dir(directory.path().join("target")).unwrap();
+        std::fs::create_dir(directory.path().join(".git")).unwrap();
+        std::fs::write(directory.path().join("target/output"), "first").unwrap();
+        std::fs::write(directory.path().join(".git/HEAD"), "first").unwrap();
+        let first = package_input_state(directory.path(), &[]).unwrap();
+        std::fs::write(directory.path().join("target/output"), "second").unwrap();
+        std::fs::write(directory.path().join(".git/HEAD"), "second").unwrap();
+        let second = package_input_state(directory.path(), &[]).unwrap();
+        assert_eq!(first, second);
+        std::fs::write(directory.path().join("input"), "changed").unwrap();
+        let changed = package_input_state(directory.path(), &[]).unwrap();
+        assert_ne!(second, changed);
+    }
+
+    #[test]
+    fn an_empty_changed_path_bypasses_even_beside_other_inputs() {
+        assert!(
+            parse_prediction(
+                b"cargo:rerun-if-changed=input.h\ncargo:rerun-if-changed=\ncargo:rerun-if-env-changed=MODE\n", b"", None
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn an_out_dir_changed_path_bypasses_execution_caching() {
+        let directory = tempfile::tempdir().unwrap();
+        let out_dir = directory.path().join("target/build/package/out");
+        let directive = format!("cargo:rerun-if-changed={}/shadow.rs\n", out_dir.display());
+        let mappings = [PathMapping::new(&out_dir, "build_script_out_dir")];
+
+        assert!(
+            parse_prediction_with_mappings(&directive, &mappings, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_link_search_path_outside_out_dir_bypasses_execution_caching() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let out_dir = target.join("debug/build/v8-abc/out");
+        let mappings = [
+            PathMapping::new(&out_dir, "build_script_out_dir"),
+            PathMapping::new(&target, "target"),
+        ];
+
+        let outside = format!(
+            "cargo:rustc-link-search={}/debug/gn_out/obj\n",
+            target.display()
+        );
+        assert!(
+            parse_prediction_with_mappings(&outside, &mappings, None)
+                .unwrap()
+                .is_none()
+        );
+        let outside_kind = format!(
+            "cargo:rustc-link-search=native={}/debug/gn_out/obj\n",
+            target.display()
+        );
+        assert!(
+            parse_prediction_with_mappings(&outside_kind, &mappings, None)
+                .unwrap()
+                .is_none()
+        );
+        let lib = format!("{}/debug/gn_out/obj/lib.a", target.display());
+        for directive in [
+            format!("rustc-link-arg={lib}"),
+            format!("rustc-link-arg-bins={lib}"),
+            format!("rustc-link-arg-bin=tool={lib}"),
+            format!("rustc-cdylib-link-arg={lib}"),
+            format!("rustc-flags=-L {}/debug/gn_out/obj", target.display()),
+            format!("rustc-link-arg={}/a.o {lib}", out_dir.display()),
+        ] {
+            let line = format!("cargo:{directive}\n");
+            assert!(
+                parse_prediction_with_mappings(&line, &mappings, None)
+                    .unwrap()
+                    .is_none(),
+                "{directive} must bypass caching"
+            );
+        }
+        let escaping = format!(
+            "cargo:rustc-link-search=native={}/../native\n",
+            out_dir.display()
+        );
+        assert!(
+            parse_prediction_with_mappings(&escaping, &mappings, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(output_links_outside_out_dir_with(&escaping, &mappings));
+        let working_dir = std::env::current_dir().unwrap();
+        let relative_mappings = [
+            PathMapping::new(working_dir.join("target"), "target"),
+            PathMapping::new(
+                working_dir.join("target/debug/build/v8-abc/out"),
+                "build_script_out_dir",
+            ),
+        ];
+        let relative = "cargo:rustc-link-search=native=target/debug/gn_out/obj\n";
+        assert!(
+            parse_prediction_with_mappings(relative, &relative_mappings, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(output_links_outside_out_dir_with(
+            relative,
+            &relative_mappings
+        ));
+        let attached = "cargo:rustc-flags=-Ltarget/debug/gn_out/obj\n";
+        assert!(
+            parse_prediction_with_mappings(attached, &relative_mappings, None)
+                .unwrap()
+                .is_none()
+        );
+        let library = "cargo:rustc-flags=-l target\n";
+        assert!(
+            parse_prediction_with_mappings(library, &relative_mappings, None)
+                .unwrap()
+                .is_some()
+        );
+        let nested = format!("cargo:rustc-link-search={}/sub/../lib\n", out_dir.display());
+        assert!(
+            parse_prediction_with_mappings(&nested, &mappings, None)
+                .unwrap()
+                .is_some()
+        );
+        let inside = format!("cargo:rustc-link-search={}/lib\n", out_dir.display());
+        assert!(
+            parse_prediction_with_mappings(&inside, &mappings, None)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_input_modified_after_the_run_started_is_noticed_in_a_tree() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60);
+        std::fs::create_dir(directory.path().join("sub")).unwrap();
+        let file = directory.path().join("sub/input");
+        std::fs::write(&file, "x").unwrap();
+        for path in [&file, &directory.path().join("sub"), directory.path()] {
+            crate::filetime_compat::set_file_mtime(path, filetime::FileTime::from_system_time(old))
+                .unwrap();
+        }
+        let since = SystemTime::now() - Duration::from_secs(30);
+        assert!(!modified_since(directory.path(), &[], since, 0).unwrap());
+        crate::filetime_compat::set_file_mtime(&file, filetime::FileTime::now()).unwrap();
+        assert!(modified_since(directory.path(), &[], since, 0).unwrap());
+        assert!(
+            !modified_since(directory.path(), &[directory.path().join("sub")], since, 0).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_input_includes_its_referent_contents() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let referent = directory.path().join("referent");
+        let link = directory.path().join("input");
+        std::fs::write(&referent, "first").unwrap();
+        symlink("referent", &link).unwrap();
+        let first = input_state(&link, &[]).unwrap();
+        std::fs::write(referent, "second").unwrap();
+        let second = input_state(&link, &[]).unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_input_under_a_dangling_link_counts_as_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(directory.path().join("gone"), &link).unwrap();
+        let missing = link.join("flag");
+
+        // Nothing says what became of the link's target, and that is no error.
+        let since = SystemTime::now() + Duration::from_secs(3600);
+        assert!(modified_since(&missing, &[], since, 0).unwrap());
+    }
+}

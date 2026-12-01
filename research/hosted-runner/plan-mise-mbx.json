@@ -1,0 +1,29 @@
+{
+  "subject": "mise",
+  "repository": "jdx/mise",
+  "parent": "809489d68c0f7a0c2eca0dd55d3757f6072b072b",
+  "toolchain": "1.100.1",
+  "rows": [
+    "mbx-shared",
+    "mbx-action-changed"
+  ],
+  "cases": [
+    {
+      "name": "no-change",
+      "ref": "809489d68c0f7a0c2eca0dd55d3757f6072b072b"
+    },
+    {
+      "name": "next-commit",
+      "ref": "603ddb87b8d49e82e0284da29f2daadc251fd9dd"
+    }
+  ],
+  "trials": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "first_build_trials": 3,
+  "free_disk": true
+}

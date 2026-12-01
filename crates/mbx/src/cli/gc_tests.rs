@@ -1,0 +1,1275 @@
+use super::*;
+use crate::store;
+use mbx_cache_core::{CacheDigest, LocalCas};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+#[test]
+fn combined_budget_respects_component_caps_and_occupied_reserves() {
+    let retention = RetentionSettings {
+        target_max_bytes: Some(80),
+        target_max_age: None,
+        target_max_executable_builds: None,
+        target_prune_outdated_dependencies: true,
+        incremental_max_bytes: Some(20),
+        incremental_max_age: None,
+        events_max_age: Some(Duration::from_secs(7 * 86_400)),
+        events_max_sessions: Some(256),
+        rustc_max_age: None,
+        max_total_bytes: Some(100),
+        target_precedence: Default::default(),
+        min_free: None,
+    };
+
+    assert_eq!(target_budget(&retention, 70, 10), Some(20));
+    assert_eq!(target_budget(&retention, 120, 10), Some(0));
+    assert_eq!(incremental_budget(&retention, 70), Some(20));
+    assert_eq!(incremental_budget(&retention, 90), Some(10));
+    assert_eq!(incremental_budget(&retention, 120), Some(0));
+    assert_eq!(store_budget(&retention, 70, Some(30)), 70);
+    assert_eq!(store_budget(&retention, 70, Some(60)), 40);
+}
+
+#[test]
+fn the_sweep_report_is_said_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    crate::util::write_atomic(
+        &store.join(SWEEP_REPORT),
+        b"removed 2 target directories\n\nevicted 3 objects\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        take_sweep_report(store),
+        vec![
+            "an earlier background collection: removed 2 target directories".to_string(),
+            "an earlier background collection: evicted 3 objects".to_string()
+        ]
+    );
+    assert!(
+        take_sweep_report(store).is_empty(),
+        "the second reader finds nothing"
+    );
+    let left = std::fs::read_dir(store.join("gc/v1"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("last-sweep-report")
+        })
+        .count();
+    assert_eq!(
+        left, 0,
+        "neither the report nor its claimed copy is left behind"
+    );
+}
+
+#[test]
+fn no_report_means_nothing_to_say() {
+    let directory = tempfile::tempdir().unwrap();
+
+    assert!(take_sweep_report(directory.path()).is_empty());
+}
+
+#[test]
+fn an_automatic_sweep_that_is_not_due_leaves_no_report() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.auto = true;
+    config.gc.interval = std::time::Duration::from_secs(3600);
+    assert!(crate::store::claim_sweep(&config.store_dir(), config.gc.interval).unwrap());
+
+    run_automatic(&config, &RetentionSettings::default()).unwrap();
+
+    assert!(!config.store_dir().join(SWEEP_REPORT).exists());
+}
+
+#[test]
+fn an_automatic_sweep_stands_down_while_another_collector_holds_the_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.auto = true;
+    config.gc.interval = std::time::Duration::ZERO;
+    let store = config.store_dir();
+    let mut other = collector_lock(&store).unwrap();
+    assert!(other.try_lock().unwrap());
+
+    run_automatic(&config, &RetentionSettings::default()).unwrap();
+
+    assert!(
+        !store.join("gc/v1/last-sweep").exists(),
+        "the sweep was neither claimed nor run"
+    );
+}
+
+#[test]
+fn sweep_reports_accumulate_until_a_build_says_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    for report in [
+        "# finished 2026-11-19 07:12 UTC\nfirst\n# end\n",
+        "older\n",
+        "# finished 2026-11-19 07:40 UTC\nsecond\n# end\n",
+    ] {
+        std::fs::create_dir_all(store.join("gc/v1")).unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(store.join(SWEEP_REPORT))
+            .and_then(|mut file| std::io::Write::write_all(&mut file, report.as_bytes()))
+            .unwrap();
+    }
+
+    assert_eq!(
+        take_sweep_report(store),
+        [
+            "an earlier background collection (finished 2026-11-19 07:12 UTC): first",
+            "an earlier background collection: older",
+            "an earlier background collection (finished 2026-11-19 07:40 UTC): second",
+        ]
+    );
+}
+
+#[test]
+fn a_build_leaves_the_report_alone_while_a_collector_writes_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    crate::util::write_atomic(&store.join(SWEEP_REPORT), b"evicted 3 objects\n").unwrap();
+    let mut collector = collector_lock(store).unwrap();
+    assert!(collector.try_lock().unwrap());
+
+    assert!(
+        take_sweep_report(store).is_empty(),
+        "not while the collector holds it"
+    );
+
+    collector.unlock().unwrap();
+    // A report written by an older version has no finish time.
+    assert_eq!(
+        take_sweep_report(store),
+        ["an earlier background collection: evicted 3 objects"]
+    );
+}
+
+#[test]
+fn leftovers_of_an_interrupted_collection_are_reported() {
+    let units = crate::target::CollectionOutcome {
+        removed_units: 3,
+        removed_unit_bytes: 2048,
+        released_bytes: 2048,
+        ..Default::default()
+    };
+    let leftovers = crate::target::CollectionOutcome {
+        removed_unit_bytes: 2048,
+        released_bytes: 2048,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        target_removals(&units, false),
+        ["removed 3 unused build units from live target directories (2.0 KiB logical)"]
+    );
+    assert_eq!(
+        target_removals(&leftovers, true),
+        [
+            "would remove build units an interrupted collection left in live target directories (2.0 KiB logical)"
+        ]
+    );
+    assert!(target_removals(&crate::target::CollectionOutcome::default(), false).is_empty());
+}
+
+#[test]
+fn relief_lowers_a_budget_by_the_shortfall_and_never_raises_it() {
+    assert_eq!(
+        relieve(Some(50), 80, 0),
+        Some(50),
+        "no shortfall, no change"
+    );
+    assert_eq!(
+        relieve(Some(50), 80, 10),
+        Some(50),
+        "the budget already frees more"
+    );
+    assert_eq!(relieve(Some(50), 80, 40), Some(40));
+    assert_eq!(
+        relieve(None, 80, 40),
+        Some(40),
+        "an unlimited budget is limited"
+    );
+    assert_eq!(
+        relieve(Some(50), 30, 40),
+        Some(0),
+        "everything collectable goes"
+    );
+}
+
+/// A minimum no disk can meet, so every probe finds the disk short.
+fn always_short() -> RetentionSettings {
+    RetentionSettings {
+        target_max_bytes: None,
+        target_max_executable_builds: None,
+        target_prune_outdated_dependencies: true,
+        target_max_age: None,
+        incremental_max_bytes: None,
+        incremental_max_age: None,
+        events_max_age: Some(Duration::from_secs(7 * 86_400)),
+        events_max_sessions: Some(256),
+        rustc_max_age: None,
+        max_total_bytes: None,
+        min_free: Some(crate::config::MinFree::Bytes(u64::MAX / 2)),
+        target_precedence: Default::default(),
+    }
+}
+
+#[test]
+fn a_short_disk_is_found_only_when_a_minimum_is_set() {
+    let directory = tempfile::tempdir().unwrap();
+    let disk = low_disk(&always_short(), directory.path()).expect("the disk is short");
+    assert!(disk.shortfall() > 0);
+    assert!(
+        disk.describe(false).contains("under the"),
+        "{}",
+        disk.describe(false)
+    );
+
+    let off = RetentionSettings {
+        min_free: None,
+        ..always_short()
+    };
+    assert_eq!(low_disk(&off, directory.path()), None);
+    let met = RetentionSettings {
+        min_free: Some(crate::config::MinFree::Bytes(0)),
+        ..always_short()
+    };
+    assert_eq!(low_disk(&met, directory.path()), None);
+}
+
+#[test]
+fn a_short_disk_brings_the_next_sweep_forward() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.interval = Duration::from_secs(3600);
+
+    assert_eq!(sweep_interval(&config, &always_short()), LOW_DISK_INTERVAL);
+    let off = RetentionSettings {
+        min_free: None,
+        ..always_short()
+    };
+    assert_eq!(sweep_interval(&config, &off), config.gc.interval);
+    config.gc.interval = Duration::ZERO;
+    assert_eq!(
+        sweep_interval(&config, &always_short()),
+        Duration::ZERO,
+        "a shorter configured interval stands"
+    );
+}
+
+#[test]
+fn a_short_disk_claims_a_detached_collector_without_running_one_here() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.target.views = false;
+    config.gc.interval = Duration::from_secs(3600);
+    let spawned = std::cell::Cell::new(0);
+    let disk = |_path: &Path| {
+        Some(crate::util::DiskSpace {
+            total: 100,
+            available: 10,
+        })
+    };
+    let spawn = |_config: &Config| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+
+    schedule_low_disk_sweep(&config, crate::config::MinFree::Bytes(90), &disk, &spawn);
+
+    assert_eq!(spawned.get(), 1);
+}
+
+#[test]
+fn a_disk_with_room_does_not_start_a_collector() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.target.views = false;
+    let spawned = std::cell::Cell::new(0);
+    let disk = |_path: &Path| {
+        Some(crate::util::DiskSpace {
+            total: 100,
+            available: 100,
+        })
+    };
+    let spawn = |_config: &Config| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+
+    schedule_low_disk_sweep(&config, crate::config::MinFree::Bytes(90), &disk, &spawn);
+
+    assert_eq!(spawned.get(), 0);
+}
+
+#[test]
+fn low_disk_collection_respects_auto_off_and_the_sweep_stamp() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.target.views = false;
+    config.gc.interval = Duration::from_secs(3600);
+    let spawned = std::cell::Cell::new(0);
+    let disk = |_path: &Path| {
+        Some(crate::util::DiskSpace {
+            total: 100,
+            available: 10,
+        })
+    };
+    let spawn = |_config: &Config| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+
+    config.gc.auto = false;
+    schedule_low_disk_sweep(&config, crate::config::MinFree::Bytes(90), &disk, &spawn);
+    assert_eq!(
+        spawned.get(),
+        0,
+        "auto=false must avoid even the disk probe"
+    );
+
+    config.gc.auto = true;
+    assert!(crate::store::claim_sweep(&config.store_dir(), config.gc.interval).unwrap());
+    schedule_low_disk_sweep(&config, crate::config::MinFree::Bytes(90), &disk, &spawn);
+    assert_eq!(spawned.get(), 0, "a fresh sweep stamp is not due");
+}
+
+#[test]
+fn a_short_disk_collects_live_targets_past_their_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    // Long ago, so neither reads as a build that is starting, and in order,
+    // so `newer` is the most recently used.
+    let views = [("older", 1), ("newer", 2)].map(|(name, updated_secs)| {
+        low_disk_view(
+            &config,
+            directory.path(),
+            name,
+            updated_secs,
+            &[("artifact", 64)],
+            false,
+        )
+    });
+
+    let unlimited = RetentionSettings {
+        min_free: None,
+        ..always_short()
+    };
+    let report = prune_targets(&config, &unlimited, config.gc.max_bytes);
+    assert_eq!(report.freed_bytes, 0, "no budget and room to spare");
+    assert!(views.iter().all(|view| view.exists()));
+
+    let report = prune_targets(&config, &always_short(), config.gc.max_bytes);
+
+    assert!(!has_outputs(&views[0]), "the older checkout's target went");
+    assert!(
+        !has_outputs(&views[1]),
+        "the newest inactive target also goes"
+    );
+    assert_eq!(report.freed_bytes, 128);
+    assert!(
+        report.removals[0].contains("under the"),
+        "the report says why: {:?}",
+        report.removals
+    );
+}
+
+#[test]
+fn json_report_includes_low_disk_target_removals() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let views = [("older", 1), ("newer", 2)].map(|(name, updated_secs)| {
+        low_disk_view(
+            &config,
+            directory.path(),
+            name,
+            updated_secs,
+            &[("artifact", 64)],
+            false,
+        )
+    });
+
+    let retention = always_short();
+    let low_disk = collect_low_disk(&config, &retention);
+    assert!(
+        !has_outputs(&views[0]),
+        "low-disk collection removed the older target"
+    );
+
+    let report = low_disk.target_report(&Default::default());
+    assert!(report.removed_directories > 0);
+    assert!(report.removed_bytes > 0);
+}
+
+#[test]
+fn a_short_disk_reaches_the_store_after_private_collections() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    let contents = b"an unrooted shared cache object";
+    let digest = CacheDigest::blake3(contents);
+    LocalCas::new(&store)
+        .store_bytes(&digest, contents)
+        .unwrap();
+    assert_eq!(
+        crate::store::stats(&store).unwrap().total_bytes(),
+        contents.len() as u64
+    );
+
+    gc::run(
+        &config,
+        config.gc.max_bytes,
+        false,
+        false,
+        None,
+        &always_short(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        crate::store::stats(&store).unwrap().total_bytes(),
+        0,
+        "low-disk collection reaches the shared store after private tiers"
+    );
+}
+
+#[test]
+fn a_stamp_error_still_runs_the_full_automatic_sweep() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::cargo_tests::managed_target_config(directory.path());
+    config.gc.auto = true;
+    config.gc.interval = Duration::ZERO;
+    let store = config.store_dir();
+    let contents = b"an unrooted shared cache object";
+    let digest = CacheDigest::blake3(contents);
+    LocalCas::new(&store)
+        .store_bytes(&digest, contents)
+        .unwrap();
+    let stamp = store.join("gc/v1/last-sweep");
+    std::fs::create_dir_all(&stamp).unwrap();
+
+    let sweep = sweep_store(&config, &always_short());
+
+    assert!(
+        sweep.delta.freed_store_bytes > 0,
+        "a failed completion stamp still reaches store collection"
+    );
+    assert!(
+        sweep.lines.iter().any(|line| {
+            line.contains("below gc.max_size")
+                && line.contains("under gc.min_free_size")
+                && line.contains("logical freed")
+        }),
+        "store relief explains why it went below its budget: {:?}",
+        sweep.lines
+    );
+    assert_eq!(crate::store::stats(&store).unwrap().total_bytes(), 0);
+}
+
+#[test]
+fn a_directory_and_one_inside_it_are_on_the_same_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let nested = directory.path().join("not/created/yet");
+
+    assert!(crate::util::same_disk(directory.path(), &nested));
+    #[cfg(target_os = "linux")]
+    assert!(
+        !crate::util::same_disk(directory.path(), Path::new("/proc")),
+        "procfs is a filesystem of its own"
+    );
+}
+
+#[test]
+fn a_combined_budget_shares_unoccupied_store_capacity() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::cargo_tests::managed_target_config(directory.path());
+        config.gc.auto = true;
+        config.gc.interval = Duration::ZERO;
+        config.gc.max_bytes = 160;
+        let retention = RetentionSettings {
+            max_total_bytes: Some(160),
+            min_free: None,
+            ..always_short()
+        };
+        let views = [("older", 1), ("newer", 2)].map(|(name, updated_secs)| {
+            low_disk_view(
+                &config,
+                directory.path(),
+                name,
+                updated_secs,
+                &[("artifact", 64)],
+                false,
+            )
+        });
+        let collect = || {
+            if automatic {
+                sweep_store(&config, &retention);
+            } else {
+                gc::run(&config, config.gc.max_bytes, false, false, None, &retention).unwrap();
+            }
+        };
+        collect();
+        assert!(
+            views.iter().all(|view| has_outputs(view)),
+            "an empty store leaves all 128 target bytes within budget"
+        );
+
+        // Store occupancy, rather than its potential 160-byte allowance,
+        // now puts the combined cache over budget.
+        let objects = config.store_dir().join("cas/v1");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::write(objects.join("object"), [0_u8; 64]).unwrap();
+        assert_eq!(occupied_store_budget(&config, &retention, 160), 64);
+        assert_eq!(occupied_store_budget(&config, &retention, 32), 32);
+        gc::run(&config, config.gc.max_bytes, true, false, None, &retention).unwrap();
+        assert!(
+            views.iter().all(|view| has_outputs(view)),
+            "dry runs preserve targets"
+        );
+        collect();
+        assert!(
+            !has_outputs(&views[0]),
+            "the older target makes room for the occupied store"
+        );
+        assert!(
+            has_outputs(&views[1]),
+            "the newest target still fits the budget"
+        );
+        let tight = RetentionSettings {
+            max_total_bytes: Some(32),
+            ..retention
+        };
+        let sweep = sweep_store(&config, &tight);
+        assert!(
+            !has_outputs(&views[1]),
+            "a tighter budget also evicts the newest inactive target"
+        );
+        assert!(
+            !sweep
+                .lines
+                .iter()
+                .any(|line| line.contains("over gc.max_total_size")),
+            "without protected targets the budget can be met: {:?}",
+            sweep.lines
+        );
+    }
+}
+
+#[test]
+fn unavailable_component_sizes_do_not_leave_room_in_a_combined_budget() {
+    for component in ["targets", "incremental", "generated"] {
+        for automatic in [false, true] {
+            for combined in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut config = super::cargo_tests::managed_target_config(directory.path());
+                config.gc.auto = true;
+                config.gc.interval = Duration::ZERO;
+                config.gc.max_bytes = 160;
+                let retention = RetentionSettings {
+                    max_total_bytes: combined.then_some(160),
+                    min_free: None,
+                    ..always_short()
+                };
+                let broken = match component {
+                    "targets" => config.target.root.join("v1"),
+                    "incremental" => config.cache_dir.join("incremental"),
+                    _ => config.cache_dir.join(crate::out_dir::ROOT),
+                };
+                // A file where a directory is required fails listing on every
+                // platform, including when the tests run with root privileges.
+                std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+                std::fs::write(&broken, b"not a directory").unwrap();
+                let objects = config.store_dir().join("cas/v1");
+                std::fs::create_dir_all(&objects).unwrap();
+                std::fs::write(objects.join("object"), [0_u8; 64]).unwrap();
+
+                if automatic {
+                    let sweep = sweep_store(&config, &retention);
+                    assert_eq!(
+                        sweep
+                            .lines
+                            .iter()
+                            .any(|line| line.contains("could not be verified")),
+                        combined,
+                        "{component}: {:?}",
+                        sweep.lines
+                    );
+                } else {
+                    // Even a failed preview must leave shared objects alone.
+                    let _ = gc::run(&config, 160, true, false, None, &retention);
+                    assert_eq!(
+                        crate::store::stats(&config.store_dir())
+                            .unwrap()
+                            .total_bytes(),
+                        64
+                    );
+                    let result = gc::run(&config, 160, false, false, None, &retention);
+                    assert_eq!(result.is_err(), component == "targets");
+                }
+                assert_eq!(
+                    crate::store::stats(&config.store_dir())
+                        .unwrap()
+                        .total_bytes(),
+                    if combined { 0 } else { 64 },
+                    "{component}, automatic={automatic}, combined={combined}"
+                );
+                assert!(broken.exists(), "the unmeasurable component is left alone");
+            }
+        }
+    }
+}
+
+#[test]
+fn incremental_report_merges_unit_counts_and_serializes_additively() {
+    let initial = crate::incremental::PruneOutcome {
+        removed_units: 2,
+        removed_directories: 1,
+        removed_bytes: 20,
+        remaining_units: 5,
+        removed_sessions: 4,
+        session_units: ["/units/a", "/units/b"].map(PathBuf::from).into(),
+        kept_hot_units: 3,
+        ..Default::default()
+    };
+    let later = crate::incremental::PruneOutcome {
+        removed_units: 3,
+        removed_bytes: 30,
+        remaining_units: 2,
+        skipped_active_units: 1,
+        removed_sessions: 2,
+        // `a` again, trimmed further by the low-disk pass, and a new one.
+        session_units: ["/units/a", "/units/c"].map(PathBuf::from).into(),
+        ..Default::default()
+    };
+    let report = serde_json::to_value(merged_incremental_report(&initial, Some(&later))).unwrap();
+    assert_eq!(report["removed_units"], 5);
+    assert_eq!(report["remaining_units"], 2);
+    assert_eq!(report["skipped_active_units"], 1);
+    assert_eq!(report["removed_directories"], 1);
+    assert_eq!(report["removed_bytes"], 50);
+    assert_eq!(report["removed_sessions"], 6);
+    assert_eq!(
+        report["session_units"], 3,
+        "a unit trimmed twice counts once"
+    );
+    assert_eq!(
+        report["kept_hot_units"], 0,
+        "the low-disk pass ignores the floor"
+    );
+    assert_eq!(
+        incremental_removal_lines(&initial, false),
+        [
+            "removed 2 learned incremental units and 1 checkout directories (20 B logical); 5 units (0 B logical) remain",
+            "removed 4 sessions from 2 learned incremental units in live checkouts",
+            "kept 3 learned incremental units used in the last hour",
+        ]
+    );
+}
+
+#[test]
+fn generated_trees_get_a_bounded_first_share_despite_busy_incremental_state() {
+    for automatic in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = super::cargo_tests::managed_target_config(directory.path());
+        let incremental = config.cache_dir.join("incremental/untracked");
+        std::fs::create_dir_all(&incremental).unwrap();
+        std::fs::write(incremental.join("busy"), [0; 200]).unwrap();
+        let root = config.cache_dir.join(crate::out_dir::ROOT);
+        for name in ["1".repeat(64), "2".repeat(64)] {
+            let tree = root.join(name);
+            std::fs::create_dir_all(&tree).unwrap();
+            std::fs::write(tree.join("generated.rs"), [0; 4]).unwrap();
+        }
+        let mut retention = RetentionSettings {
+            incremental_max_bytes: Some(100),
+            incremental_max_age: None,
+            events_max_age: Some(Duration::from_secs(7 * 86_400)),
+            events_max_sessions: Some(256),
+            rustc_max_age: None,
+            target_max_bytes: None,
+            target_max_age: None,
+            min_free: None,
+            ..always_short()
+        };
+        let collect = |retention: &RetentionSettings| {
+            if automatic {
+                prune_targets(&config, retention, config.gc.max_bytes);
+            } else {
+                gc::run(&config, config.gc.max_bytes, false, false, None, retention).unwrap();
+            }
+        };
+        collect(&retention);
+        let generated = crate::out_dir::stats(&root).unwrap();
+        assert_eq!(generated.remaining_directories, 2);
+        assert_eq!(
+            generated.remaining_bytes, 8,
+            "under the 10-byte first share"
+        );
+        assert!(incremental.join("busy").exists());
+        retention.incremental_max_bytes = Some(40);
+        collect(&retention);
+        let generated = crate::out_dir::stats(&root).unwrap();
+        assert_eq!(generated.remaining_directories, 1);
+        assert_eq!(
+            generated.remaining_bytes, 4,
+            "capped at one tenth of the share"
+        );
+    }
+}
+
+#[test]
+fn target_report_carries_what_eviction_released_on_disk() {
+    let initial = crate::target::CollectionOutcome {
+        removed_views: 1,
+        removed_bytes: 2048,
+        released_bytes: 1024,
+        remaining_bytes: 4096,
+        ..Default::default()
+    };
+    let later = crate::target::CollectionOutcome {
+        removed_units: 1,
+        removed_unit_bytes: 512,
+        released_bytes: 512,
+        ..Default::default()
+    };
+    let report = serde_json::to_value(merged_target_report(&initial, Some(&later))).unwrap();
+    assert_eq!(report["removed_bytes"], 2048);
+    assert_eq!(report["released_bytes"], 1536);
+
+    assert_eq!(
+        target_removals(&initial, false),
+        [
+            "removed 1 target directories (2.0 KiB logical, 0 whose checkouts are gone and 0 whose checkouts may still exist); 4.0 KiB logical remain, 1.0 KiB released on disk"
+        ]
+    );
+    assert_eq!(
+        target_removals(&later, false),
+        ["removed 1 unused build units from live target directories (512 B logical)"],
+        "said only when it differs"
+    );
+}
+
+#[test]
+fn leftovers_of_an_interrupted_view_removal_are_reported() {
+    let outcome = crate::target::CollectionOutcome {
+        removed_bytes: 2048,
+        released_bytes: 2048,
+        ..Default::default()
+    };
+    assert_eq!(
+        target_removals(&outcome, false),
+        ["removed target directories an interrupted collection left (2.0 KiB logical)"]
+    );
+}
+
+/// A managed view for `name`, last used at `updated_secs`, holding `files`.
+/// With `gone`, its checkout no longer exists.
+fn low_disk_view(
+    config: &Config,
+    root: &Path,
+    name: &str,
+    updated_secs: u64,
+    files: &[(&str, usize)],
+    gone: bool,
+) -> PathBuf {
+    let workspace = root.join(name);
+    std::fs::create_dir_all(&workspace).unwrap();
+    let view = crate::target::place(
+        config,
+        &workspace,
+        &workspace.join("target"),
+        false,
+        &crate::target::ViewLease::acquire(&config.target.root, &workspace).unwrap(),
+    )
+    .expect("the target is managed");
+    for (file, bytes) in files {
+        std::fs::write(view.join(file), vec![0_u8; *bytes]).unwrap();
+    }
+    let record = view.with_extension("json");
+    let mut fields: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    fields["updated_secs"] = updated_secs.into();
+    std::fs::write(&record, serde_json::to_vec(&fields).unwrap()).unwrap();
+    if gone {
+        std::fs::remove_dir_all(&workspace).unwrap();
+    }
+    view
+}
+
+#[cfg(unix)]
+#[test]
+fn a_target_round_that_frees_nothing_logical_still_progresses() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    // A view no record this build reads describes is never collected, and
+    // keeps the file the removable view links.
+    let kept = crate::target::view_dir(&config.target.root, Path::new("/elsewhere"));
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.with_extension("json"), b"{}").unwrap();
+    std::fs::write(kept.join("shared"), vec![0_u8; 64]).unwrap();
+    let view = low_disk_view(&config, directory.path(), "gone", 1, &[], true);
+    std::fs::hard_link(kept.join("shared"), view.join("shared")).unwrap();
+
+    let mut collection = LowDiskCollection::default();
+    assert!(collect_low_disk_targets(
+        &config,
+        &always_short(),
+        u64::MAX,
+        &mut collection
+    ));
+    assert!(!has_outputs(&view));
+    let targets = collection.targets.as_ref().unwrap();
+    assert_eq!(
+        targets.freed_bytes(),
+        0,
+        "the kept view still holds the file"
+    );
+    assert_eq!(targets.deleted_files, 1);
+
+    assert!(
+        !collect_low_disk_targets(&config, &always_short(), u64::MAX, &mut collection),
+        "nothing is left to remove"
+    );
+    assert!(kept.join("shared").exists());
+}
+
+#[test]
+fn a_target_round_that_only_finishes_leftovers_progresses() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let live = low_disk_view(&config, directory.path(), "live", 1, &[], false);
+    let leftover = live.with_file_name(format!("abandoned{}1-x", crate::target::REMOVAL_SUFFIX));
+    std::fs::create_dir_all(leftover.join("debug/deps")).unwrap();
+    std::fs::write(leftover.join("debug/deps/libold.rlib"), b"old").unwrap();
+    // No shortfall leaves the budget at what the views hold, and no age
+    // limit prunes units, so the leftovers are all this round removes.
+    let mut collection = LowDiskCollection::default();
+    assert!(collect_low_disk_targets(
+        &config,
+        &always_short(),
+        0,
+        &mut collection
+    ));
+    assert!(!leftover.exists());
+    assert!(live.exists());
+    let targets = collection.targets.as_ref().unwrap();
+    assert_eq!(targets.removed_views, 0);
+    assert_eq!(targets.removed_units, 0);
+    assert_eq!(targets.deleted_files, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_low_disk_target_line_says_what_was_released_on_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let view = low_disk_view(&config, directory.path(), "gone", 1, &[("own", 1024)], true);
+    let object = directory.path().join("store-object");
+    std::fs::write(&object, vec![0_u8; 1024]).unwrap();
+    std::fs::hard_link(&object, view.join("restored")).unwrap();
+
+    let collection = collect_low_disk(&config, &always_short());
+
+    assert!(!has_outputs(&view));
+    let line = collection
+        .lines
+        .iter()
+        .find(|line| line.contains("target directories"))
+        .expect("a target line");
+    assert!(
+        line.contains("(2.0 KiB logical") && line.ends_with(", 1.0 KiB released on disk"),
+        "{line}"
+    );
+    let report = collection.target_report(&Default::default());
+    assert_eq!(report.removed_bytes, 2048);
+    assert_eq!(report.released_bytes, 1024);
+}
+
+#[test]
+fn an_incremental_round_progresses_on_any_deletion() {
+    use crate::incremental::PruneOutcome;
+    assert!(!gc::incremental_progressed(&PruneOutcome::default()));
+    let partly_evicted = PruneOutcome {
+        session_units: [PathBuf::from("unit")].into_iter().collect(),
+        ..PruneOutcome::default()
+    };
+    assert!(gc::incremental_progressed(&partly_evicted));
+    let freed = PruneOutcome {
+        removed_bytes: 1,
+        ..PruneOutcome::default()
+    };
+    assert!(gc::incremental_progressed(&freed));
+    let removed_unit = PruneOutcome {
+        removed_units: 1,
+        ..PruneOutcome::default()
+    };
+    assert!(gc::incremental_progressed(&removed_unit));
+}
+
+#[test]
+fn the_released_figure_never_lands_on_the_line_about_kept_directories() {
+    let outcome = crate::target::CollectionOutcome {
+        removed_bytes: 2048,
+        released_bytes: 1024,
+        kept_active_views: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        target_removals(&outcome, false),
+        [
+            "removed target directories an interrupted collection left (2.0 KiB logical), 1.0 KiB released on disk",
+            "kept 2 target directories in use by running commands",
+        ]
+    );
+}
+
+#[test]
+fn the_released_figure_sits_beside_the_total_when_several_removals_print() {
+    let outcome = crate::target::CollectionOutcome {
+        removed_views: 1,
+        removed_bytes: 2048,
+        removed_units: 3,
+        removed_unit_bytes: 1024,
+        released_bytes: 1024,
+        remaining_bytes: 4096,
+        kept_active_views: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        target_removals(&outcome, false),
+        [
+            "removed 1 target directories (2.0 KiB logical, 0 whose checkouts are gone and 0 whose checkouts may still exist, 1 kept because it may be in use); 4.0 KiB logical remain",
+            "removed 3 unused build units from live target directories (1.0 KiB logical)",
+            "1.0 KiB of the 3.0 KiB logical removed was released on disk",
+        ]
+    );
+    assert_eq!(
+        target_removals(&outcome, true)[2],
+        "1.0 KiB of the 3.0 KiB logical to remove would be released on disk"
+    );
+}
+
+// Re-execute only this test in a child. Pipes synchronize at the start of the
+// real sweep body, after the collector lock and due check, without sleeps.
+#[test]
+fn automatic_collector_subprocess() {
+    let Some(root) = std::env::var_os("MBX_TEST_SWEEP_ROOT") else {
+        return;
+    };
+    let mut config = super::cargo_tests::managed_target_config(Path::new(&root));
+    config.gc.auto = true;
+    config.gc.interval = Duration::from_secs(3600);
+    if std::env::var_os("MBX_TEST_SWEEP_ABORT").is_some() {
+        let store = config.store_dir();
+        std::panic::set_hook(Box::new(move |_| {
+            // The collector's hook must stamp before chaining to this one.
+            if !store::sweep_is_due(&store, Duration::from_secs(3600)) {
+                std::fs::write(store.join("panic-hook-chained"), b"stamped").unwrap();
+            }
+            std::process::abort();
+        }));
+    }
+    run_automatic(&config, &RetentionSettings::default()).unwrap();
+}
+
+struct TestCollector(std::process::Child);
+
+impl TestCollector {
+    fn start(root: &Path, abort: bool) -> Self {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "cli::gc_tests::automatic_collector_subprocess",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("MBX_TEST_SWEEP_ROOT", root)
+            .env("MBX_TEST_SWEEP_BODY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if abort {
+            command.env("MBX_TEST_SWEEP_ABORT", "1");
+        }
+        Self(command.spawn().unwrap())
+    }
+
+    /// Wait, at most a minute, for the collector to reach its sweep body.
+    ///
+    /// Bounded so that a collector which deadlocks before the body fails the
+    /// test instead of hanging the suite.
+    fn entered(&mut self) {
+        use std::io::BufRead as _;
+        let stderr = self.0.stderr.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(stderr).read_line(&mut line);
+            let _ = sender.send(line);
+        });
+        let line = receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the collector should reach its sweep body");
+        assert_eq!(line.trim(), "sweep body entered");
+    }
+
+    /// Wait, at most a minute, for the collector to exit.
+    fn wait(&mut self) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the collector should exit"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn release(&mut self, command: &[u8]) {
+        use std::io::Write as _;
+        self.0.stdin.take().unwrap().write_all(command).unwrap();
+    }
+}
+
+impl Drop for TestCollector {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn stale_sweep_store(root: &Path) -> PathBuf {
+    let config = super::cargo_tests::managed_target_config(root);
+    let store = config.store_dir();
+    store::record_sweep(&store).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(store.join("gc/v1/last-sweep"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    store
+}
+
+#[test]
+fn a_killed_automatic_collector_leaves_the_sweep_due() {
+    let root = tempfile::tempdir().unwrap();
+    let store = stale_sweep_store(root.path());
+    let mut collector = TestCollector::start(root.path(), false);
+    collector.entered();
+    assert!(store::sweep_is_due(&store, Duration::from_secs(3600)));
+    collector.0.kill().unwrap();
+    assert!(!collector.wait().success());
+    assert!(store::sweep_is_due(&store, Duration::from_secs(3600)));
+    assert_eq!(
+        std::fs::metadata(store.join("gc/v1/last-sweep"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        std::time::SystemTime::UNIX_EPOCH
+    );
+}
+
+#[test]
+fn a_completed_automatic_collector_records_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let store = stale_sweep_store(root.path());
+    let mut collector = TestCollector::start(root.path(), false);
+    collector.entered();
+    assert!(store::sweep_is_due(&store, Duration::from_secs(3600)));
+    collector.release(b"finish\n");
+    assert!(collector.wait().success());
+    assert!(!store::sweep_is_due(&store, Duration::from_secs(3600)));
+}
+
+#[test]
+fn competing_automatic_collectors_leave_the_stamp_to_the_winner() {
+    let root = tempfile::tempdir().unwrap();
+    let store = stale_sweep_store(root.path());
+    let mut first = TestCollector::start(root.path(), false);
+    first.entered();
+    let mut second = TestCollector::start(root.path(), false);
+    assert!(second.wait().success());
+    use std::io::Read as _;
+    let mut output = String::new();
+    second
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert!(
+        output.is_empty(),
+        "the second collector never enters the body"
+    );
+    assert!(store::sweep_is_due(&store, Duration::from_secs(3600)));
+    first.release(b"finish\n");
+    assert!(first.wait().success());
+    assert!(!store::sweep_is_due(&store, Duration::from_secs(3600)));
+}
+
+#[test]
+fn a_panicking_automatic_collector_records_before_the_previous_hook_aborts() {
+    let root = tempfile::tempdir().unwrap();
+    let store = stale_sweep_store(root.path());
+    let mut collector = TestCollector::start(root.path(), true);
+    collector.entered();
+    collector.release(b"panic\n");
+    assert!(!collector.wait().success());
+    assert!(!store::sweep_is_due(&store, Duration::from_secs(3600)));
+    assert_eq!(
+        std::fs::read(store.join("panic-hook-chained")).unwrap(),
+        b"stamped"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_short_disk_retries_targets_after_sparse_files_release_little_space() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    // Probe with a small file before creating the large logical fixtures.
+    let probe_path = directory.path().join("sparse-probe");
+    let probe = std::fs::File::create(&probe_path).unwrap();
+    probe.set_len(1024 * 1024).unwrap();
+    if probe.metadata().unwrap().blocks() * 512 >= 1024 * 1024 {
+        eprintln!("skipping: the test filesystem does not create sparse files with set_len");
+        return;
+    }
+    drop(probe);
+    std::fs::remove_file(probe_path).unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let mut views = Vec::new();
+    for (name, updated_secs) in [("older", 1), ("newer", 2)] {
+        let view = low_disk_view(&config, directory.path(), name, updated_secs, &[], false);
+        // Logical eviction exceeds the shortfall, but releases almost no blocks.
+        let sparse = std::fs::File::create(view.join("sparse")).unwrap();
+        if let Err(error) = sparse.set_len(128 * 1024 * 1024 * 1024) {
+            eprintln!("skipping: the test filesystem cannot hold a 128 GiB file: {error}");
+            return;
+        }
+        views.push(view);
+    }
+    let available = crate::util::disk_space(&config.target.root)
+        .unwrap()
+        .available;
+    let retention = RetentionSettings {
+        min_free: Some(crate::config::MinFree::Bytes(
+            available + 64 * 1024 * 1024 * 1024,
+        )),
+        ..always_short()
+    };
+
+    let collection = collect_low_disk(&config, &retention);
+
+    assert!(!has_outputs(&views[0]), "the first logical eviction ran");
+    assert!(
+        !has_outputs(&views[1]),
+        "the disk is still short after the first eviction, so collection must retry"
+    );
+    assert_eq!(collection.targets.unwrap().removed_views, 2);
+}
+
+/// A budget sweep keeps a target a program is using without a lease, and
+/// says so; a sweep on a short disk takes it anyway, in its first pass and in
+/// the low-disk rounds after it (jdx/mr-boxington#872).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_keeps_its_target_from_the_budget_but_not_from_a_short_disk() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let view = low_disk_view(
+        &config,
+        directory.path(),
+        "busy",
+        1,
+        &[("artifact", 64)],
+        false,
+    );
+    let budget = RetentionSettings {
+        target_max_bytes: Some(0),
+        min_free: None,
+        ..always_short()
+    };
+    let _open = std::fs::File::open(view.join("artifact")).unwrap();
+
+    let report = prune_targets(&config, &budget, config.gc.max_bytes);
+
+    assert!(view.exists());
+    assert_eq!(report.freed_bytes, 0);
+    assert!(
+        report
+            .removals
+            .iter()
+            .any(|line| line == "kept 1 target directories in use by running commands"),
+        "{:?}",
+        report.removals
+    );
+
+    let report = prune_targets(&config, &always_short(), config.gc.max_bytes);
+    assert!(!has_outputs(&view), "{:?}", report.removals);
+
+    let view = low_disk_view(
+        &config,
+        directory.path(),
+        "busy",
+        1,
+        &[("artifact", 64)],
+        false,
+    );
+    let _open = std::fs::File::open(view.join("artifact")).unwrap();
+    let mut collection = LowDiskCollection::default();
+    assert!(collect_low_disk_targets(
+        &config,
+        &always_short(),
+        u64::MAX,
+        &mut collection
+    ));
+    assert!(!has_outputs(&view));
+}
+
+#[test]
+fn configured_session_count_reaches_gc_and_dry_run() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let sessions = config.store_dir().join("sessions/v1");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for id in ["100-1-aaaa", "200-1-bbbb"] {
+        std::fs::write(sessions.join(format!("{id}.jsonl")), b"{}\n").unwrap();
+    }
+    let retention = RetentionSettings {
+        events_max_age: None,
+        events_max_sessions: Some(1),
+        min_free: None,
+        ..RetentionSettings::default()
+    };
+    gc::run(&config, u64::MAX, true, false, None, &retention).unwrap();
+    assert!(sessions.join("100-1-aaaa.jsonl").exists());
+    gc::run(&config, u64::MAX, false, false, None, &retention).unwrap();
+    assert!(!sessions.join("100-1-aaaa.jsonl").exists());
+    assert!(sessions.join("200-1-bbbb.jsonl").exists());
+}
+
+// Collection may leave an empty placeholder; old outputs must be gone.
+fn has_outputs(path: &std::path::Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}

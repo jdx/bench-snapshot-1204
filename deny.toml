@@ -1,0 +1,30 @@
+[advisories]
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+  "Apache-2.0",
+  # zstd-sys 2.1.3 declares "BSD-3-Clause AND BSD-2-Clause". Permissive, OSI
+  # approved, and FSF Free/Libre, like the rest of this list.
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  # foldhash, by way of ratatui's line cache. Permissive, OSI approved, and FSF
+  # Free/Libre, on the same terms as the rest of this list.
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,890 @@
+name: hosted-runner-bench
+
+# The runner scenario of benchmarks/real_world.py, with job A and job B as two
+# real jobs on fresh GitHub-hosted runners and the state between them carried
+# by actions/cache, or by the mbx GitHub Action or Swatinem/rust-cache for the
+# action rows.
+# research/hosted-runner/hosted.py describes the rows and the plan's options.
+#
+# A run starts when a pull request from a bench/hosted-* branch of this
+# repository is given the `hosted-bench` label, and at no other time: not on
+# a push, and not when a pull request changes this file. The trigger is a pull
+# request because the action rows need the action to save their seed, and the
+# action saves from a same-repository pull request when asked
+# (save-on-pull-request), but never from a push to a branch that is neither
+# the default nor protected. Any other label starts the workflow too; the plan
+# job's condition skips it, and with it every job that needs the plan.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+# Per label, so labelling the pull request with something else cannot cancel
+# a run. Removing `hosted-bench` and adding it again cancels the run under way.
+concurrency:
+  group: hosted-runner-bench-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+# An explicit `shell: bash` runs with -o pipefail, so a failing command before
+# a pipe fails its step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    if: >-
+      github.event.label.name == 'hosted-bench' &&
+      startsWith(github.head_ref, 'bench/hosted-') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      subject: ${{ steps.plan.outputs.subject }}
+      seeds: ${{ steps.plan.outputs.seeds }}
+      seed_trials: ${{ steps.plan.outputs.seed_trials }}
+      rows: ${{ steps.plan.outputs.rows }}
+      cases: ${{ steps.plan.outputs.cases }}
+      trials: ${{ steps.plan.outputs.trials }}
+      measure_timeout: ${{ steps.plan.outputs.measure_timeout }}
+      runner: ${{ steps.plan.outputs.runner }}
+      toolchain: ${{ steps.plan.outputs.toolchain }}
+      free_disk: ${{ steps.plan.outputs.free_disk }}
+      apt_packages: ${{ steps.plan.outputs.apt_packages }}
+    steps:
+      # The pull request's head commit, not the merge commit GitHub makes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - id: plan
+        name: Read plan.json
+        run: |
+          set -eu
+          python3 -I research/hosted-runner/hosted.py plan research/hosted-runner/plan.json | tee -a "$GITHUB_OUTPUT"
+      # The later jobs check the subject out into the workspace, so their
+      # scripts come from this artifact rather than from a checkout there.
+      - name: Stage scripts
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/hosted-scripts"
+          cp research/hosted-runner/hosted.py research/hosted-runner/summarize.py \
+            research/hosted-runner/probe.py research/hosted-runner/restorelab.py \
+            research/hosted-runner/plan.json benchmarks/real_world.py \
+            "$RUNNER_TEMP/hosted-scripts/"
+          git rev-parse HEAD > "$RUNNER_TEMP/hosted-scripts/workflow-revision"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hosted-scripts
+          path: ${{ runner.temp }}/hosted-scripts
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # Every binary a row runs: mbx built from the head commit, the mbx release,
+  # and kache, each checked against a pinned SHA-256 where it is downloaded.
+  # The released action row downloads mbx 1.32.0 itself; job A and job B
+  # check that it says what this release says.
+  build-mbx:
+    name: Build mbx and fetch the released tools
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RELEASED_VERSION: "1.32.0"
+      RELEASED_URL: https://github.com/jdx/mr-boxington/releases/download/v1.32.0/mbx-x86_64-unknown-linux-gnu.tar.gz
+      # The tarball's hash is the one SHA256SUMS of the release lists. The
+      # binary's is that of the mbx inside it.
+      RELEASED_TARBALL_SHA256: 254231757fee31a03bb7a324ecea111cc1fd42e60416c33cfbf46ba56a4ffcf4
+      RELEASED_BINARY_SHA256: 378076b926b7f006e3027fb8f127f3917ccd5a6f71f68e104cde82f1985d2e6e
+      # kache's latest release on 2026-12-03. The tarball's hash is that of
+      # the release asset as downloaded that day; the two binaries' are those
+      # inside it. The client starts kache-engine from its own directory, so
+      # both are installed side by side.
+      KACHE_VERSION: "2.5.0"
+      KACHE_URL: https://github.com/kunobi-ninja/kache/releases/download/v2.5.0/kache-x86_64-unknown-linux-musl.tar.gz
+      KACHE_TARBALL_SHA256: 483ddab1e0453cdf2c28285383e4ca16551fcd58ac6faed88c112edc44d3dca3
+      KACHE_BINARY_SHA256: b67dc01906208491362442211efbc652f6d8ac03c18ff3ac57bbb018fbc6ff29
+      KACHE_ENGINE_SHA256: 537cd5cc5deceeed97ab963d6bab94ec22656ec3c1cb2fa3baffd285299a3ad7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      # The plan's system packages, for a subject whose build needs a library
+      # the image lacks. hosted.py has checked each name.
+      - name: Install the plan's system packages
+        if: needs.plan.outputs.apt_packages != ''
+        timeout-minutes: 10
+        env:
+          APT_PACKAGES: ${{ needs.plan.outputs.apt_packages }}
+        run: |
+          set -eu
+          sudo apt-get update
+          # Word splitting is the point: one argument per package.
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      # The plan's toolchain, before anything reads `rustc -V`; without one,
+      # the image's compiler.
+      - name: Install the plan's Rust toolchain
+        if: needs.plan.outputs.toolchain != ''
+        env:
+          TOOLCHAIN: ${{ needs.plan.outputs.toolchain }}
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$TOOLCHAIN"
+          rustc -V
+      # A rerun with unchanged sources skips the release build.
+      - id: built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: hosted-mbx-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.runner }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('crates/**', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain*') }}
+          path: ${{ runner.temp }}/mbx-built
+      - name: Build mbx
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          rustc -V
+          cargo build --locked --release -p mbx
+          mkdir -p "$RUNNER_TEMP/mbx-built"
+          cp target/release/mbx "$RUNNER_TEMP/mbx-built/mbx"
+          git rev-parse HEAD > "$RUNNER_TEMP/mbx-built/source-revision"
+          rustc -V > "$RUNNER_TEMP/mbx-built/rustc"
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: hosted-mbx-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.runner }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('crates/**', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain*') }}
+          path: ${{ runner.temp }}/mbx-built
+      - name: Download released mbx
+        run: |
+          set -eu
+          download="$RUNNER_TEMP/mbx-released-download"
+          mkdir "$download" "$download/extracted"
+          curl -fsSL --retry 3 -o "$download/mbx.tar.gz" "$RELEASED_URL"
+          echo "$RELEASED_TARBALL_SHA256  $download/mbx.tar.gz" | sha256sum -c -
+          tar -xzf "$download/mbx.tar.gz" -C "$download/extracted" --no-same-owner mbx
+          echo "$RELEASED_BINARY_SHA256  $download/extracted/mbx" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/hosted-bin"
+          install -m 0755 "$download/extracted/mbx" "$RUNNER_TEMP/hosted-bin/mbx-released"
+      - name: Download kache
+        run: |
+          set -eu
+          download="$RUNNER_TEMP/kache-download"
+          mkdir "$download" "$download/extracted"
+          curl -fsSL --retry 3 -o "$download/kache.tar.gz" "$KACHE_URL"
+          echo "$KACHE_TARBALL_SHA256  $download/kache.tar.gz" | sha256sum -c -
+          tar -xzf "$download/kache.tar.gz" -C "$download/extracted" --no-same-owner kache kache-engine
+          echo "$KACHE_BINARY_SHA256  $download/extracted/kache" | sha256sum -c -
+          echo "$KACHE_ENGINE_SHA256  $download/extracted/kache-engine" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/hosted-bin"
+          install -m 0755 "$download/extracted/kache" "$download/extracted/kache-engine" "$RUNNER_TEMP/hosted-bin/"
+      - name: Stage binaries
+        run: |
+          set -eu
+          bin="$RUNNER_TEMP/hosted-bin"
+          install -m 0755 "$RUNNER_TEMP/mbx-built/mbx" "$bin/mbx"
+          cp "$RUNNER_TEMP/mbx-built/source-revision" "$RUNNER_TEMP/mbx-built/rustc" "$bin/"
+          git rev-parse HEAD > "$bin/workflow-revision"
+          echo "$RELEASED_VERSION" > "$bin/released-version"
+          echo "$KACHE_VERSION" > "$bin/kache-version"
+          "$bin/mbx" --version
+          "$bin/mbx-released" --version
+          "$bin/kache" --version
+          (cd "$bin" && sha256sum mbx mbx-released kache kache-engine | tee SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hosted-bin
+          path: ${{ runner.temp }}/hosted-bin
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # Job A, `seed_trial` times per row that keeps something. Trial 1 is the
+  # row's seed: it saves the entry every measure job of the row restores,
+  # which for a harness row holds exactly what the row keeps
+  # (RUNNER_PERSISTS) and for an action row is what the action saves. The
+  # other trials build the same commit on their own runners and save nothing,
+  # so the first build has several samples and the row still one entry.
+  seed:
+    name: Seed ${{ matrix.row.name }} (${{ matrix.seed_trial }})
+    needs: [plan, build-mbx]
+    strategy:
+      fail-fast: false
+      matrix:
+        row: ${{ fromJSON(needs.plan.outputs.seeds) }}
+        seed_trial: ${{ fromJSON(needs.plan.outputs.seed_trials) }}
+    runs-on: ${{ needs.plan.outputs.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      SUBJECT: ${{ fromJSON(needs.plan.outputs.subject).name }}
+      ROW: ${{ matrix.row.name }}
+      ACTION: ${{ matrix.row.action }}
+      SEED_TRIAL: ${{ matrix.seed_trial }}
+      SAVED: ${{ matrix.seed_trial == 1 }}
+    steps:
+      # Into the default workspace path, as in every measure job: rustc's
+      # incremental state is only reused at the path it was written at.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ fromJSON(needs.plan.outputs.subject).repository }}
+          ref: ${{ fromJSON(needs.plan.outputs.subject).parent }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hosted-scripts
+          path: ${{ runner.temp }}/hosted-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hosted-bin
+          path: ${{ runner.temp }}/hosted-bin
+      # For a plan with free_disk: the image's preinstalled SDKs go, before
+      # anything is restored or built, so a subject whose target and store
+      # exceed the runner's free disk can be measured at all.
+      - name: Free the runner's disk
+        if: needs.plan.outputs.free_disk == 'true'
+        timeout-minutes: 10
+        run: |
+          set -eu
+          df -B1 --output=avail,target / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -B1 --output=avail,target / | tail -1
+      # The plan's system packages, for a subject whose build needs a library
+      # the image lacks. hosted.py has checked each name.
+      - name: Install the plan's system packages
+        if: needs.plan.outputs.apt_packages != ''
+        timeout-minutes: 10
+        env:
+          APT_PACKAGES: ${{ needs.plan.outputs.apt_packages }}
+        run: |
+          set -eu
+          sudo apt-get update
+          # Word splitting is the point: one argument per package.
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      # The plan's toolchain, before anything reads `rustc -V`; without one,
+      # the image's compiler.
+      - name: Install the plan's Rust toolchain
+        if: needs.plan.outputs.toolchain != ''
+        env:
+          TOOLCHAIN: ${{ needs.plan.outputs.toolchain }}
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$TOOLCHAIN"
+          rustc -V
+      - id: setup
+        name: Compute the cache key and paths
+        run: |
+          set -eu
+          # Artifacts do not keep the executable bit.
+          chmod 0755 "$RUNNER_TEMP"/hosted-bin/{mbx,mbx-released,kache,kache-engine}
+          # Cargo's downloads stay in ~/.cargo, outside every harness row's
+          # entry. The action rows' entries hold the registry.
+          echo "image CARGO_HOME=${CARGO_HOME:-unset}"
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          rustc_version=$(rustc -V)
+          echo "$rustc_version"
+          toolchain=$(printf '%s' "$rustc_version" | sha256sum | cut -c1-16)
+          # The key is "<prefix>-<shared>". Swatinem/rust-cache takes the two
+          # halves as prefix-key and shared-key and appends its own hashes.
+          prefix="hosted-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [ "$SAVED" = true ]; then
+            shared="$SUBJECT-$ROW-$toolchain"
+            {
+              echo "out=seed-$ROW"
+              echo "artifact=hosted-seed-$ROW"
+            } >> "$GITHUB_OUTPUT"
+          else
+            # A key of the trial's own, so the action row's restore misses.
+            # No measure job restores it; the post step saves under it only
+            # when the plan's first_builds_save names the trial (save=true
+            # below). The harness rows use none.
+            shared="$SUBJECT-$ROW-first$SEED_TRIAL-$toolchain"
+            {
+              echo "out=first-$ROW-$SEED_TRIAL"
+              echo "artifact=hosted-first-$ROW-$SEED_TRIAL"
+            } >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "key=$prefix-$shared"
+            echo "prefix=$prefix"
+            echo "shared=$shared"
+          } >> "$GITHUB_OUTPUT"
+          # The plan's seed options: the trial's variant, whether its action
+          # saves (always for seed trial 1), and whether to record the disks.
+          python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" seed-options \
+            --plan "$RUNNER_TEMP/hosted-scripts/plan.json" --row "$ROW" --seed-trial "$SEED_TRIAL" \
+            | tee -a "$GITHUB_OUTPUT"
+          if [ "$ACTION" = changed ] || [ "$ACTION" = changed-objects ]; then
+            # The changed action uses the mbx on PATH when `version` is
+            # omitted, so the binary under test goes there, alone.
+            mkdir -p "$RUNNER_TEMP/mbx-under-test"
+            install -m 0755 "$RUNNER_TEMP/hosted-bin/mbx" "$RUNNER_TEMP/mbx-under-test/mbx"
+            echo "$RUNNER_TEMP/mbx-under-test" >> "$GITHUB_PATH"
+          fi
+          if [ -z "$ACTION" ]; then
+            {
+              echo "paths<<HOSTED_PATHS_EOF"
+              python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" cache-paths \
+                --row "$ROW" --checkout "$GITHUB_WORKSPACE" --bench "$RUNNER_TEMP/bench"
+              echo "HOSTED_PATHS_EOF"
+            } | tee -a "$GITHUB_OUTPUT"
+          fi
+      # Beside seed.json, which job A reads it into, so the save's time can
+      # be read against the disk the runner drew.
+      - name: Record the runner's disks
+        if: steps.setup.outputs.restore_probe == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          OUT: ${{ steps.setup.outputs.out }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/hosted-out/$OUT"
+          python3 -I "$RUNNER_TEMP/hosted-scripts/restorelab.py" disk-facts \
+            --workspace "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/hosted-out/$OUT/runner-disk.json"
+      # Skipped for a plan whose seed_fetch is false: job A's build then
+      # downloads only the crates it compiles.
+      - name: Fetch the subject's crates
+        run: |
+          set -eu
+          python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" fetch \
+            --subject "$SUBJECT" --checkout "$GITHUB_WORKSPACE" --bench "$RUNNER_TEMP/bench" \
+            --plan "$RUNNER_TEMP/hosted-scripts/plan.json" --seed
+      # The action rows: default settings, with an explicit key so the entry
+      # can be found and deleted, restore-keys equal to it so no other entry
+      # is restored in its place, and a save only from the seed, or for the
+      # changed row from the extra first builds the plan's first_builds_save
+      # names. The plan's seed_variants "keep" leaves the dirty-page limits.
+      - id: released
+        if: matrix.row.action == 'released'
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        with:
+          # The release build-mbx downloads (RELEASED_VERSION).
+          version: "1.32.0"
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+          save-on-pull-request: ${{ matrix.seed_trial == 1 }}
+      - id: changed
+        if: matrix.row.action == 'changed'
+        uses: jdx/bench-snapshot-1204@bf3db0c7f3425c1937ba83a32eace601fbc11c05 # action candidate
+        with:
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+          save-on-pull-request: ${{ matrix.seed_trial == 1 || steps.setup.outputs.save == 'true' }}
+          raise-dirty-page-limits: ${{ steps.setup.outputs.variant != 'keep' }}
+      # The same two actions in objects mode: the entry is mbx's export of
+      # its store rather than the target.
+      - id: released_objects
+        if: matrix.row.action == 'released-objects'
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        with:
+          version: "1.32.0"
+          github-cache-mode: objects
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+          save-on-pull-request: ${{ matrix.seed_trial == 1 }}
+      - id: changed_objects
+        if: matrix.row.action == 'changed-objects'
+        uses: jdx/bench-snapshot-1204@bf3db0c7f3425c1937ba83a32eace601fbc11c05 # action candidate
+        with:
+          github-cache-mode: objects
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+          save-on-pull-request: ${{ matrix.seed_trial == 1 }}
+      # Swatinem/rust-cache with its defaults (CARGO_INCREMENTAL=0, workspace
+      # crates left out of the entry). Its key is
+      # "<prefix-key>-<shared-key>-<os>-<arch>-<env hash>-<lock hash>", so
+      # the report finds it under hosted-<run id>-, and every measure job of
+      # the row computes the seed's key. Extra first builds use a shared key
+      # of their own and miss. Only the seed saves.
+      - id: swatinem
+        if: matrix.row.action == 'swatinem'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ${{ steps.setup.outputs.prefix }}
+          shared-key: ${{ steps.setup.outputs.shared }}
+          save-if: ${{ matrix.seed_trial == 1 }}
+      - name: Job A build
+        env:
+          SAVE: ${{ matrix.seed_trial == 1 || steps.setup.outputs.save == 'true' }}
+          CACHE_KEY: ${{ steps.setup.outputs.key }}
+          OUT: ${{ steps.setup.outputs.out }}
+          CACHE_HIT: ${{ steps.released.outputs.cache-hit || steps.changed.outputs.cache-hit || steps.released_objects.outputs.cache-hit || steps.changed_objects.outputs.cache-hit || steps.swatinem.outputs.cache-hit }}
+          SAVE_ELIGIBLE: ${{ steps.released.outputs.cache-save-eligible || steps.changed.outputs.cache-save-eligible || steps.released_objects.outputs.cache-save-eligible || steps.changed_objects.outputs.cache-save-eligible }}
+          SAVE_REASON: ${{ steps.released.outputs.cache-save-reason || steps.changed.outputs.cache-save-reason || steps.released_objects.outputs.cache-save-reason || steps.changed_objects.outputs.cache-save-reason }}
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/hosted-out/$OUT"
+          key="$CACHE_KEY"
+          # A harness row's extra trial saves nothing, so it names no key.
+          if [ -z "$ACTION" ] && [ "$SAVED" != true ]; then key=""; fi
+          status=0
+          python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" job-a \
+            --subject "$SUBJECT" --row "$ROW" \
+            --seed-trial "$SEED_TRIAL" --saved "$SAVE" \
+            --checkout "$GITHUB_WORKSPACE" --bench "$RUNNER_TEMP/bench" \
+            --mbx "$RUNNER_TEMP/hosted-bin/mbx" \
+            --mbx-released "$RUNNER_TEMP/hosted-bin/mbx-released" \
+            --kache "$RUNNER_TEMP/hosted-bin/kache" \
+            --cache-key "$key" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --cache-hit "$CACHE_HIT" --save-eligible "$SAVE_ELIGIBLE" --save-reason "$SAVE_REASON" \
+            --plan "$RUNNER_TEMP/hosted-scripts/plan.json" \
+            --out "$out/seed.json" || status=$?
+          cp "$RUNNER_TEMP"/bench/report/*.log "$out/" || true
+          exit "$status"
+      # Exactly what the row keeps; the measure job restores the same list,
+      # since a different list would be a different cache version. The action
+      # rows' seeds save in the action's post step, after a successful job.
+      - if: matrix.seed_trial == 1 && matrix.row.action == ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.setup.outputs.key }}
+          path: ${{ steps.setup.outputs.paths }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ steps.setup.outputs.artifact }}
+          path: ${{ runner.temp }}/hosted-out
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
+  # Job B: one fresh runner per row, case and trial. A failed seed fails only
+  # its own row's jobs (at the restore), so the other rows are still measured.
+  measure:
+    name: ${{ matrix.row.name }} ${{ matrix.case.name }} (${{ matrix.trial }})
+    needs: [plan, build-mbx, seed]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-mbx.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        row: ${{ fromJSON(needs.plan.outputs.rows) }}
+        case: ${{ fromJSON(needs.plan.outputs.cases) }}
+        trial: ${{ fromJSON(needs.plan.outputs.trials) }}
+    runs-on: ${{ needs.plan.outputs.runner }}
+    # 30 minutes, more for a plan with restore_experiments.
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.measure_timeout || '30') }}
+    permissions:
+      contents: read
+    env:
+      SUBJECT: ${{ fromJSON(needs.plan.outputs.subject).name }}
+      ROW: ${{ matrix.row.name }}
+      SEEDED: ${{ matrix.row.seeded }}
+      ACTION: ${{ matrix.row.action }}
+      CASE: ${{ matrix.case.name }}
+      TRIAL: ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ fromJSON(needs.plan.outputs.subject).repository }}
+          ref: ${{ matrix.case.ref }}
+          fetch-depth: ${{ matrix.case.fetch_depth }}
+          persist-credentials: false
+      # The identity, dates and message fix the commit's hash.
+      - name: Create the test commit
+        if: matrix.case.revert != ''
+        env:
+          REVERT: ${{ matrix.case.revert }}
+          EXPECT: ${{ matrix.case.expect }}
+        run: |
+          set -eu
+          git revert --no-commit "$REVERT"
+          GIT_AUTHOR_NAME=bench GIT_AUTHOR_EMAIL=bench@localhost \
+            GIT_COMMITTER_NAME=bench GIT_COMMITTER_EMAIL=bench@localhost \
+            GIT_AUTHOR_DATE="2026-11-29T00:00:00Z" GIT_COMMITTER_DATE="2026-11-29T00:00:00Z" \
+            git commit -q -m "test: revert $REVERT on the build-script fix (benchmark only)"
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$EXPECT" ]; then
+            echo "::error::the revert of $REVERT made $actual, expected $EXPECT"
+            exit 1
+          fi
+          echo "HEAD is $actual"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hosted-scripts
+          path: ${{ runner.temp }}/hosted-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hosted-bin
+          path: ${{ runner.temp }}/hosted-bin
+      - if: matrix.row.seeded
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hosted-seed-${{ matrix.row.name }}
+          path: ${{ runner.temp }}/hosted-seed
+      # For a plan with free_disk: the image's preinstalled SDKs go, before
+      # anything is restored or built, so a subject whose target and store
+      # exceed the runner's free disk can be measured at all.
+      - name: Free the runner's disk
+        if: needs.plan.outputs.free_disk == 'true'
+        timeout-minutes: 10
+        run: |
+          set -eu
+          df -B1 --output=avail,target / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -B1 --output=avail,target / | tail -1
+      # The plan's system packages, for a subject whose build needs a library
+      # the image lacks. hosted.py has checked each name.
+      - name: Install the plan's system packages
+        if: needs.plan.outputs.apt_packages != ''
+        timeout-minutes: 10
+        env:
+          APT_PACKAGES: ${{ needs.plan.outputs.apt_packages }}
+        run: |
+          set -eu
+          sudo apt-get update
+          # Word splitting is the point: one argument per package.
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      # The plan's toolchain, before anything reads `rustc -V`; without one,
+      # the image's compiler.
+      - name: Install the plan's Rust toolchain
+        if: needs.plan.outputs.toolchain != ''
+        env:
+          TOOLCHAIN: ${{ needs.plan.outputs.toolchain }}
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$TOOLCHAIN"
+          rustc -V
+      - id: setup
+        name: Compute the cache key and paths
+        run: |
+          set -eu
+          chmod 0755 "$RUNNER_TEMP"/hosted-bin/{mbx,mbx-released,kache,kache-engine}
+          echo "image CARGO_HOME=${CARGO_HOME:-unset}"
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          # The fetch marker, the restore sample and the disk facts job B reads.
+          echo "RESTORE_DIR=$RUNNER_TEMP/hosted-restore" >> "$GITHUB_ENV"
+          rustc_version=$(rustc -V)
+          # "false" for a trial in the plan's builtin_warm_off_trials: the
+          # changed action then leaves the compiler alone, and job B sets
+          # MBX_COMPILER_WARM=0 for the build.
+          compiler_warm=$(jq -r --argjson trial "$TRIAL" \
+            'if ((.builtin_warm_off_trials // []) | index($trial)) == null then "true" else "false" end' \
+            "$RUNNER_TEMP/hosted-scripts/plan.json")
+          echo "compiler_warm=$compiler_warm" | tee -a "$GITHUB_OUTPUT"
+          # fetch, restore_probe, experiments and variant: the plan's restore
+          # options for this row and trial; all off, and variant=baseline, for
+          # a plan without them.
+          python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" trial-options \
+            --plan "$RUNNER_TEMP/hosted-scripts/plan.json" --row "$ROW" --trial "$TRIAL" | tee -a "$GITHUB_OUTPUT"
+          if [ "$SEEDED" != true ]; then
+            echo "$rustc_version (no seed: $ROW keeps nothing)"
+            echo "seed=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          seed="$RUNNER_TEMP/hosted-seed/seed-$ROW/seed.json"
+          # The seed's own attempt, so a rerun of failed measure jobs finds
+          # the entry the first attempt saved.
+          attempt=$(jq -er '.run_attempt' "$seed")
+          echo "$rustc_version (job A: $(jq -r '.rustc' "$seed"))"
+          toolchain=$(printf '%s' "$rustc_version" | sha256sum | cut -c1-16)
+          {
+            echo "key=hosted-$GITHUB_RUN_ID-$attempt-$SUBJECT-$ROW-$toolchain"
+            echo "prefix=hosted-$GITHUB_RUN_ID-$attempt"
+            echo "shared=$SUBJECT-$ROW-$toolchain"
+            echo "seed=$seed"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$ACTION" = changed ] || [ "$ACTION" = changed-objects ]; then
+            mkdir -p "$RUNNER_TEMP/mbx-under-test"
+            install -m 0755 "$RUNNER_TEMP/hosted-bin/mbx" "$RUNNER_TEMP/mbx-under-test/mbx"
+            echo "$RUNNER_TEMP/mbx-under-test" >> "$GITHUB_PATH"
+          fi
+          if [ -z "$ACTION" ]; then
+            {
+              echo "paths<<HOSTED_PATHS_EOF"
+              python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" cache-paths \
+                --row "$ROW" --checkout "$GITHUB_WORKSPACE" --bench "$RUNNER_TEMP/bench"
+              echo "HOSTED_PATHS_EOF"
+            } | tee -a "$GITHUB_OUTPUT"
+          fi
+      # For a trial the plan's restore_variants lists under "dirty", on the
+      # changed action row or the swatinem row: let far more of memory hold
+      # dirty pages before writeback starts and before writers are throttled.
+      # Before the disk facts, so they record the raised limits, and before
+      # the timer.
+      - name: Raise the dirty-page limits
+        if: steps.setup.outputs.variant == 'dirty'
+        run: sudo sysctl -w vm.dirty_background_ratio=50 vm.dirty_ratio=80
+      # For a trial the plan's restore_variants lists under "wide", on the
+      # changed action row or the swatinem row: the allowance a 16 GiB runner
+      # has at the kernel's default 10 and 20 percent, as ratios of this
+      # 8 GiB runner's memory. Before the disk facts and the timer, as above.
+      - name: Widen the dirty-page limits to a 16 GiB runner's allowance
+        if: steps.setup.outputs.variant == 'wide'
+        run: sudo sysctl -w vm.dirty_background_ratio=20 vm.dirty_ratio=40
+      # For a plan with restore_probe: what the runner's disks are, and a
+      # 1 GiB dd on the workspace's and /mnt's, before the fetch and the timer.
+      - name: Record the runner's disks
+        if: steps.setup.outputs.restore_probe == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -eu
+          mkdir -p "$RESTORE_DIR"
+          python3 -I "$RUNNER_TEMP/hosted-scripts/restorelab.py" disk-facts \
+            --workspace "$GITHUB_WORKSPACE" --out "$RESTORE_DIR/runner-disk.json"
+      # Before the timer, as the local harness fetches before any timed cell.
+      # The action rows' restore then brings the registry back over the same
+      # files, so their action step still downloads and unpacks it. A trial in
+      # the plan's no_fetch_trials skips it; the marker says that it ran.
+      - name: Fetch the subject's crates
+        run: |
+          set -eu
+          python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" fetch \
+            --subject "$SUBJECT" --checkout "$GITHUB_WORKSPACE" --bench "$RUNNER_TEMP/bench" \
+            --plan "$RUNNER_TEMP/hosted-scripts/plan.json" --trial "$TRIAL" \
+            --marker "$RESTORE_DIR/fetched"
+      # Start after the common runner/bootstrap work but before the cache
+      # action. The action's own setup is part of real workflow wall time.
+      # For a plan with restore_probe, a sampler starts first, in its own
+      # session, and runs until Job B build leaves its stop file.
+      - name: Start restore-and-build timer
+        env:
+          RESTORE_PROBE: ${{ steps.setup.outputs.restore_probe }}
+        run: |
+          set -eu
+          if [ "$RESTORE_PROBE" = true ]; then
+            mkdir -p "$RESTORE_DIR"
+            setsid nohup python3 -I "$RUNNER_TEMP/hosted-scripts/probe.py" sample \
+              --out "$RESTORE_DIR/restore-probe.json" --stop-file "$RESTORE_DIR/restore-probe.stop" \
+              </dev/null >"$RESTORE_DIR/restore-probe.log" 2>&1 &
+          fi
+          echo "HOSTED_STARTED_NS=$(date +%s%N)" >> "$GITHUB_ENV"
+      # For a trial in the plan's warm_restore_trials: read the toolchain
+      # pages job A's build had in memory (the seed's pages.json) in the
+      # background, so the reads overlap the restore instead of stalling the
+      # first rustc. Inside the timer, as a job doing this would pay for
+      # starting it; job B records what the warm read and when it finished.
+      - name: Warm the compiler's pages
+        if: matrix.row.seeded
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/hosted-warm"
+          python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" warm-start \
+            --plan "$RUNNER_TEMP/hosted-scripts/plan.json" --trial "$TRIAL" \
+            --map "$RUNNER_TEMP/hosted-seed/seed-$ROW/pages.json" \
+            --out "$RUNNER_TEMP/hosted-warm/warm.json"
+      - if: matrix.row.seeded && matrix.row.action == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.setup.outputs.key }}
+          fail-on-cache-miss: true
+          path: ${{ steps.setup.outputs.paths }}
+      # Restore only: save-on-pull-request is left at its default, off. The
+      # whole step is timed, so it counts installing or staging mbx too.
+      - id: released
+        if: matrix.row.action == 'released'
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        with:
+          version: "1.32.0"
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+      # For a trial the plan's restore_variants lists under "keep" or "wide":
+      # the same action with `raise-dirty-page-limits: false`, so the kernel's
+      # limits stay at the runner's values ("keep") or at the step above's
+      # ("wide") through the restore; the action would raise 20 and 40 to 50 and 80.
+      - id: changed
+        if: matrix.row.action == 'changed' && steps.setup.outputs.variant != 'memory'
+        uses: jdx/bench-snapshot-1204@bf3db0c7f3425c1937ba83a32eace601fbc11c05 # action candidate
+        with:
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+          compiler-warm: ${{ steps.setup.outputs.compiler_warm }}
+          raise-dirty-page-limits: ${{ steps.setup.outputs.variant != 'keep' && steps.setup.outputs.variant != 'wide' }}
+          # "notimes": every source file keeps the time the checkout gave it.
+          restore-source-times: ${{ steps.setup.outputs.variant != 'notimes' }}
+      # For a trial the plan's restore_variants lists under "memory": the same
+      # step, for the variant that downloads the archive into /dev/shm,
+      # restoring the same entry.
+      - id: changed_memory
+        if: matrix.row.action == 'changed' && steps.setup.outputs.variant == 'memory'
+        uses: jdx/bench-snapshot-1204@bf3db0c7f3425c1937ba83a32eace601fbc11c05 # action candidate
+        with:
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+          compiler-warm: ${{ steps.setup.outputs.compiler_warm }}
+      - id: released_objects
+        if: matrix.row.action == 'released-objects'
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        with:
+          version: "1.32.0"
+          github-cache-mode: objects
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+      - id: changed_objects
+        if: matrix.row.action == 'changed-objects'
+        uses: jdx/bench-snapshot-1204@bf3db0c7f3425c1937ba83a32eace601fbc11c05 # action candidate
+        with:
+          github-cache-mode: objects
+          cache-key: ${{ steps.setup.outputs.key }}
+          restore-keys: ${{ steps.setup.outputs.key }}
+          compiler-warm: ${{ steps.setup.outputs.compiler_warm }}
+      # The seed's prefix and shared key, so the action computes the seed's
+      # key; a case that changes Cargo.toml or Cargo.lock changes its lock
+      # hash and restores the seed's entry as a partial match. Never saves.
+      - id: swatinem
+        if: matrix.row.action == 'swatinem'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ${{ steps.setup.outputs.prefix }}
+          shared-key: ${{ steps.setup.outputs.shared }}
+          save-if: "false"
+      - id: job_b
+        name: Job B build
+        env:
+          SEED: ${{ steps.setup.outputs.seed }}
+          RESTORE_PROBE: ${{ steps.setup.outputs.restore_probe }}
+          CACHE_HIT: ${{ steps.released.outputs.cache-hit || steps.changed.outputs.cache-hit || steps.changed_memory.outputs.cache-hit || steps.released_objects.outputs.cache-hit || steps.changed_objects.outputs.cache-hit || steps.swatinem.outputs.cache-hit }}
+        run: |
+          set -eu
+          restored=$(date +%s%N)
+          if [ "$RESTORE_PROBE" = true ]; then
+            touch "$RESTORE_DIR/restore-probe.stop"
+          fi
+          python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" job-b \
+            --subject "$SUBJECT" --row "$ROW" --case "$CASE" --trial "$TRIAL" \
+            --checkout "$GITHUB_WORKSPACE" --bench "$RUNNER_TEMP/bench" \
+            --mbx "$RUNNER_TEMP/hosted-bin/mbx" \
+            --mbx-released "$RUNNER_TEMP/hosted-bin/mbx-released" \
+            --kache "$RUNNER_TEMP/hosted-bin/kache" \
+            --seed "$SEED" --cache-hit "$CACHE_HIT" \
+            --plan "$RUNNER_TEMP/hosted-scripts/plan.json" \
+            --started-ns "$HOSTED_STARTED_NS" --restored-ns "$restored" \
+            --warm-map "$RUNNER_TEMP/hosted-seed/seed-$ROW/pages.json" \
+            --warm-out "$RUNNER_TEMP/hosted-warm/warm.json" \
+            --restore-dir "$RESTORE_DIR" \
+            --out "$RUNNER_TEMP/hosted-out/trial-$ROW-$CASE-$TRIAL/trial.json"
+      # For a row in the plan's restore_experiments: after the build and its
+      # records, pack what the action saves and time taking it apart. The
+      # results go beside trial.json in restore-experiments.json. Never fails
+      # the job; it stops starting experiments after 12 minutes.
+      - name: Time extracting the action's entry
+        if: >-
+          !cancelled() &&
+          steps.setup.outputs.experiments == 'true' &&
+          (steps.job_b.outcome == 'success' || steps.job_b.outcome == 'failure')
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -eu
+          python3 -I "$RUNNER_TEMP/hosted-scripts/restorelab.py" experiments \
+            --target "$GITHUB_WORKSPACE/target" --cargo-home "$CARGO_HOME" \
+            --tool-dir "$RUNNER_TEMP/mbx-target-tool" \
+            --lab "$RUNNER_TEMP/hosted-restore-lab" --mnt /mnt \
+            --out "$RUNNER_TEMP/hosted-out/trial-$ROW-$CASE-$TRIAL/restore-experiments.json"
+      - name: Record a failed job
+        if: always()
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/hosted-out/trial-$ROW-$CASE-$TRIAL"
+          mkdir -p "$out"
+          if [ -d "$RUNNER_TEMP/bench/report" ]; then
+            find "$RUNNER_TEMP/bench/report" -maxdepth 1 -name '*.log' -exec cp {} "$out/" \;
+          fi
+          if [ -f "$RUNNER_TEMP/hosted-scripts/hosted.py" ]; then
+            python3 -I "$RUNNER_TEMP/hosted-scripts/hosted.py" record-failure \
+              --out "$out/trial.json" --row "$ROW" --case "$CASE" --trial "$TRIAL" \
+              --reason "the job failed before job B recorded the trial"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: hosted-trial-${{ matrix.row.name }}-${{ matrix.case.name }}-${{ matrix.trial }}
+          path: ${{ runner.temp }}/hosted-out
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
+  report:
+    name: Report
+    needs: [plan, seed, measure]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # `gh cache list`, for the size of each row's cache entry.
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hosted-scripts
+          path: ${{ runner.temp }}/hosted-scripts
+      # A failed seed leaves no seed or trial artifacts to match, and the
+      # summary still has to say which trials are missing.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: hosted-seed-*
+          path: ${{ runner.temp }}/hosted-results
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: hosted-first-*
+          path: ${{ runner.temp }}/hosted-results
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: hosted-trial-*
+          path: ${{ runner.temp }}/hosted-results
+          merge-multiple: true
+      # Read-only. The entries stay until someone deletes them; the summary
+      # lists them with the command that does. They are scoped to the pull
+      # request's merge ref, so only this pull request's runs can restore them.
+      - name: List this run's cache entries
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          results="$RUNNER_TEMP/hosted-results"
+          mkdir -p "$results"
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "hosted-$GITHUB_RUN_ID-" \
+            --limit 100 --json key,sizeInBytes,createdAt > "$results/cache-entries.json"
+          jq -r '["key", "size_bytes"], (.[] | [.key, (.sizeInBytes | tostring)]) | @tsv' \
+            "$results/cache-entries.json" | tee "$results/cache-entries.tsv"
+      - id: summary
+        name: Summarize
+        run: |
+          set -u
+          results="$RUNNER_TEMP/hosted-results"
+          mkdir -p "$results"
+          cp "$RUNNER_TEMP/hosted-scripts/plan.json" "$RUNNER_TEMP/hosted-scripts/workflow-revision" "$results/"
+          status=0
+          python3 -I "$RUNNER_TEMP/hosted-scripts/summarize.py" \
+            --plan "$RUNNER_TEMP/hosted-scripts/plan.json" --results "$results" \
+            --repository "$GITHUB_REPOSITORY" \
+            --markdown "$results/summary.md" --json "$results/summary.json" || status=$?
+          if [ -f "$results/summary.md" ]; then
+            cat "$results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: hosted-results
+          path: ${{ runner.temp }}/hosted-results
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+      - name: Fail on problems
+        if: steps.summary.outputs.status != '0'
+        env:
+          STATUS: ${{ steps.summary.outputs.status }}
+        run: |
+          echo "::error::the summary listed failed or missing trials (exit $STATUS)"
+          exit 1

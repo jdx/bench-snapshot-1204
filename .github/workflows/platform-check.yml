@@ -1,0 +1,254 @@
+name: platform-check
+
+# Builds mbx from this commit, then builds jdx/hk with it five times on one
+# runner with a local store, to show that the build works end to end on
+# GitHub-hosted Windows and macOS (Linux as the control) and that, after a
+# commit, a compile starts from incremental state fetched from the store.
+#
+# Jobs, each on a fresh hk `target/`:
+#   A  the base commit with an empty store;
+#   B  the next commit, with the store's incremental/ deleted first, so the
+#      state it needs must come from the cached result (the check);
+#   C  as B with MBX_SHARED_INCREMENTAL=0, for comparison;
+#   B2 as B again;
+#   D  the base commit again.
+# Then `mbx gc --dry-run` and `mbx doctor`. Every log is uploaded.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TOOLCHAIN: "1.100.1"
+  HK_REPOSITORY: https://github.com/jdx/hk
+  HK_BASE: 27bb615768b85c9ac88e2abf8895219b44462871
+  HK_NEXT: fc29ead1456ba7c1f62826c284126410a4014b00
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # PC is the work directory as a path bash reads; on Windows it is the
+      # MSYS form of $RUNNER_TEMP, and native programs get `cygpath -w` of it.
+      - name: Prepare the work directory
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = Windows ]; then
+            temp=$(cygpath -u "$RUNNER_TEMP")
+            exe=.exe
+            git config --global core.longpaths true
+          else
+            temp=$RUNNER_TEMP
+            exe=
+          fi
+          work="$temp/pc"
+          mkdir -p "$work/bin" "$work/logs" "$work/tmp"
+          {
+            echo "PC=$work"
+            echo "EXE=$exe"
+          } >> "$GITHUB_ENV"
+      - name: Install Rust ${{ env.TOOLCHAIN }}
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$TOOLCHAIN"
+          rustc -Vv | tee "$PC/logs/rustc-Vv.txt"
+          cargo -V
+      - name: Build mbx
+        run: |
+          set -eu
+          start=$(date +%s)
+          cargo build --locked --release -p mbx
+          echo "mbx release build: $(( $(date +%s) - start ))s" | tee "$PC/logs/build-mbx.txt"
+          cp "target/release/mbx$EXE" "$PC/bin/mbx$EXE"
+          "$PC/bin/mbx$EXE" --version | tee -a "$PC/logs/build-mbx.txt"
+      - name: Clone hk
+        run: |
+          set -eu
+          git -c core.autocrlf=false clone --quiet "$HK_REPOSITORY" "$PC/hk"
+          git -C "$PC/hk" config core.autocrlf false
+          parent=$(git -C "$PC/hk" rev-parse "$HK_NEXT^")
+          if [ "$parent" != "$HK_BASE" ]; then
+            echo "::error::$HK_NEXT's parent is $parent, not $HK_BASE"
+            exit 1
+          fi
+      # The sequence of the macOS check, job for job. A failing build does not
+      # stop it; the next step judges every job.
+      - name: Run the job sequence
+        run: |
+          set -eu
+          D=$PC
+          L="$D/logs"
+          MBX="$D/bin/mbx$EXE"
+          native() {
+            if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
+          }
+          # mbx's store holds read-only files and directories.
+          force_rm() {
+            [ -e "$1" ] || return 0
+            chmod -R u+w "$1" 2>/dev/null || true
+            rm -rf -- "$1" 2>/dev/null || true
+            if [ -e "$1" ] && [ "$RUNNER_OS" = Windows ]; then
+              # $env:RM_PATH is PowerShell's, not the shell's.
+              # shellcheck disable=SC2016
+              RM_PATH=$(cygpath -w "$1") pwsh -NoProfile -NonInteractive -Command \
+                'Remove-Item -LiteralPath $env:RM_PATH -Recurse -Force'
+            fi
+            if [ -e "$1" ]; then
+              echo "::error::could not delete $1"
+              return 1
+            fi
+          }
+          mbxw() {
+            env MBX_CACHE_DIR="$(native "$D/cache")" MBX_TARGET_ROOT="$(native "$D/targets")" \
+              TMPDIR="$(native "$D/tmp")" LANG=C.UTF-8 TERM=dumb CI=true \
+              MBX_TARGET_VIEWS=0 MBX_SUMMARY=full "$@"
+          }
+          prep() { # commit
+            force_rm "$D/hk/target"
+            git -C "$D/hk" checkout -q "$1"
+            git -C "$D/hk" log --oneline -1
+          }
+          rmincr() { # job name
+            {
+              echo "== cache/incremental top level before delete:"
+              ls -la "$D/cache/incremental" 2>&1 || true
+              du -sh "$D/cache/incremental" 2>&1 || true
+            } >> "$L/$1.pre"
+            force_rm "$D/cache/incremental"
+          }
+          # hk's own Windows CI builds libgit2 and OpenSSL from source.
+          hk_features=
+          if [ "$RUNNER_OS" = Windows ]; then
+            hk_features=git2/vendored-libgit2,git2/vendored-openssl
+          fi
+          job() { # name [VAR=value ...]
+            name=$1
+            shift
+            cd "$D/hk"
+            start=$(date +%s)
+            status=0
+            if [ -n "$hk_features" ]; then
+              mbxw "$@" "$MBX" build --locked --features "$hk_features" > "$L/$name.log" 2>&1 || status=$?
+            else
+              mbxw "$@" "$MBX" build --locked > "$L/$name.log" 2>&1 || status=$?
+            fi
+            wall=$(( $(date +%s) - start ))
+            echo "exit=$status wall=${wall}s" >> "$L/$name.log"
+            printf '%s\t%s\t%s\n' "$name" "$status" "$wall" >> "$L/times.tsv"
+            echo "$name exit=$status wall=${wall}s"
+          }
+
+          prep "$HK_BASE"; job A
+          for _ in $(seq 1 36); do
+            [ -e "$D/cache/actions/gc/v1/last-sweep" ] && break
+            sleep 5
+          done
+          if [ -e "$D/cache/actions/gc/v1/last-sweep" ]; then
+            echo "A done; last-sweep present" > "$L/A.done"
+          else
+            echo "A done; no last-sweep after 180s" > "$L/A.done"
+          fi
+          prep "$HK_NEXT"; rmincr B; job B
+          status=0
+          "$D/hk/target/debug/hk$EXE" --version > "$L/hk-version.txt" 2>&1 || status=$?
+          echo "$status" > "$L/hk-version.rc"
+          echo "== cache top level after B:" > "$L/cache-top-after-B.txt"
+          du -sh "$D"/cache/* >> "$L/cache-top-after-B.txt" 2>&1 || true
+          prep "$HK_NEXT"; rmincr C; job C MBX_SHARED_INCREMENTAL=0
+          prep "$HK_NEXT"; rmincr B2; job B2
+          prep "$HK_BASE"; job D
+          cd "$D"
+          mbxw "$MBX" gc --dry-run > "$L/gc-dry-run.log" 2>&1 || echo "exit=$?" >> "$L/gc-dry-run.log"
+          mbxw "$MBX" doctor > "$L/doctor.log" 2>&1 || echo "exit=$?" >> "$L/doctor.log"
+          du -sh "$D"/cache/* > "$L/cache-top-end.txt" 2>&1 || true
+          echo "finished" > "$L/ALL.done"
+      - name: Check the results
+        run: |
+          set -eu
+          L="$PC/logs"
+          fail=0
+          for file in times.tsv B.log; do
+            if [ ! -f "$L/$file" ]; then
+              echo "::error::the job sequence left no $file"
+              exit 1
+            fi
+          done
+          for name in A B C B2 D; do
+            line=$(awk -F '\t' -v n="$name" '$1 == n' "$L/times.tsv")
+            status=$(printf '%s' "$line" | cut -f2)
+            if [ "$status" != 0 ]; then
+              echo "::error::job $name exited ${status:-without a record}"
+              fail=1
+            fi
+          done
+          fetched=$(tr -d '\r' < "$L/B.log" \
+            | sed -nE 's/.*mbx\[cache\]: incremental state: ([0-9]+) compilations started from fetched state.*/\1/p' | tail -1)
+          hits=$(tr -d '\r' < "$L/B.log" \
+            | sed -nE 's/.*mbx\[cache\]: ([0-9]+) hits, [0-9]+ misses.*/\1/p' | tail -1)
+          echo "B: $fetched compilations started from fetched state, $hits hits"
+          if [ -z "$fetched" ] || [ "$fetched" -lt 1 ]; then
+            echo "::error::job B started ${fetched:-no} compilations from fetched state; expected at least 1"
+            fail=1
+          fi
+          if [ -z "$hits" ] || [ "$hits" -lt 1 ]; then
+            echo "::error::job B reported ${hits:-no} cache hits; expected more than 0"
+            fail=1
+          fi
+          hk_status=$(cat "$L/hk-version.rc" 2>/dev/null || echo missing)
+          cat "$L/hk-version.txt" 2>/dev/null || true
+          if [ "$hk_status" != 0 ] || ! command grep -q '^hk ' "$L/hk-version.txt"; then
+            echo "::error::the hk built in job B did not run (exit $hk_status)"
+            fail=1
+          fi
+          exit "$fail"
+      - name: Write the summary
+        if: always()
+        run: |
+          set -u
+          L="${PC:-}/logs"
+          {
+            echo "## platform-check: $RUNNER_OS ($RUNNER_ARCH)"
+            echo
+            echo '```'
+            cat "$L/rustc-Vv.txt" 2>/dev/null | head -1
+            cat "$L/build-mbx.txt" 2>/dev/null
+            echo '```'
+            echo
+            echo "| job | exit | wall (s) |"
+            echo "|---|---|---|"
+            if [ -f "$L/times.tsv" ]; then
+              awk -F '\t' '{ printf "| %s | %s | %s |\n", $1, $2, $3 }' "$L/times.tsv"
+            fi
+            for name in A B C B2 D; do
+              [ -f "$L/$name.log" ] || continue
+              echo
+              echo "### $name"
+              echo '```'
+              tr -d '\r' < "$L/$name.log" | command grep -E 'mbx\[cache\]:|^exit=' || true
+              echo '```'
+            done
+            echo
+            echo "hk --version after B: $(cat "$L/hk-version.txt" 2>/dev/null | head -1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: platform-check-${{ matrix.os }}
+          path: ${{ runner.temp }}/pc/logs
+          if-no-files-found: warn
+          retention-days: 30
