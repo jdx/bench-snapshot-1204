@@ -5,19 +5,17 @@ on:
       name: {required: true, type: string}
       repository: {required: true, type: string}
       parent: {required: true, type: string}
-      parallel: {required: true, type: number}
+      trial: {required: true, type: number}
 permissions: {}
 defaults:
   run:
     shell: bash
 jobs:
   seed:
-    name: save ${{ matrix.variant }} ${{ matrix.trial }}
+    name: save ${{ matrix.variant }} ${{ inputs.trial }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.parallel }}
       matrix:
-        trial: [1, 2, 3]
         variant: [before, after]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
@@ -39,13 +37,13 @@ jobs:
         uses: jdx/mr-boxington-action@5a55824160d3244507c6a42741d4bc15712c1d9b
         with:
           version: "2.0.0"
-          cache-generation: incr-${{ github.run_id }}-${{ inputs.name }}-before-${{ matrix.trial }}
+          cache-generation: incr-${{ github.run_id }}-${{ inputs.name }}-before-${{ inputs.trial }}
           save-on-pull-request: true
       - if: matrix.variant == 'after'
         uses: jdx/mr-boxington-action@b87fb7dad0c9b7c376251791dadbdcc20ae192ba
         with:
           version: "2.0.0"
-          cache-generation: incr-${{ github.run_id }}-${{ inputs.name }}-after-${{ matrix.trial }}
+          cache-generation: incr-${{ github.run_id }}-${{ inputs.name }}-after-${{ inputs.trial }}
           save-on-pull-request: true
       - run: mbx build --locked
   cleanup:
