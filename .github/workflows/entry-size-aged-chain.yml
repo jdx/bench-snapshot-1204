@@ -96,7 +96,7 @@ jobs:
           save-on-pull-request: true
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@892a4d77ab5feffd9896a3267468f36622356f55 # claude/smaller-target-entry
+        uses: jdx/mr-boxington-action@a450472612d8e29b81bec66308bde461149300f5 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-first
           restore-keys: ${{ env.KEY }}-first
@@ -153,7 +153,7 @@ jobs:
           save-on-pull-request: true
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@892a4d77ab5feffd9896a3267468f36622356f55 # claude/smaller-target-entry
+        uses: jdx/mr-boxington-action@a450472612d8e29b81bec66308bde461149300f5 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-update
           restore-keys: ${{ env.KEY }}-first
@@ -211,7 +211,7 @@ jobs:
           save-on-pull-request: true
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@892a4d77ab5feffd9896a3267468f36622356f55 # claude/smaller-target-entry
+        uses: jdx/mr-boxington-action@a450472612d8e29b81bec66308bde461149300f5 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-aged
           restore-keys: ${{ env.KEY }}-update
@@ -283,7 +283,7 @@ jobs:
           selective-restore: ${{ matrix.case == 'selective' }}
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@892a4d77ab5feffd9896a3267468f36622356f55 # claude/smaller-target-entry
+        uses: jdx/mr-boxington-action@a450472612d8e29b81bec66308bde461149300f5 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-aged
           restore-keys: ${{ env.KEY }}-aged
