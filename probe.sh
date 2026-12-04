@@ -52,18 +52,43 @@ find "$tool" -path '*incremental*' -type f -printf '%s %f\n' | awk '{
 
 existing=()
 for p in "$@"; do [ -e "$p" ] && existing+=("$p"); done
-read_all() { echo "[probe]   tar bytes $(tar -cf - -P "$@" 2>/dev/null | wc -c)"; }
+lscpu | grep -E '^CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket|Model name' | sed 's/^/[probe] /'
+zstd --version | sed 's/^/[probe] /'
+lsblk -d -o NAME,MODEL,SIZE,ROTA,TYPE 2>/dev/null | sed 's/^/[probe] disk /'
+df -B1 --output=source,avail,target / "$target" 2>/dev/null | sed 's/^/[probe] df /'
+meminfo() { grep -E 'MemAvailable|^Cached|^Dirty' /proc/meminfo | tr -s ' ' | tr '\n' ' ' | sed 's/^/[probe] /'; echo; }
 compress() {
-  local level=$1
+  local label=$1
   shift
-  echo "[probe]   zstd $level bytes $(tar -cf - -P "$@" 2>/dev/null | zstd -T0 "$level" -q -c | wc -c)"
+  echo "[probe]   $label bytes $(tar -cf - -P "${existing[@]}" 2>/dev/null | "$@" | wc -c)"
 }
-timed "tar read, pages as the build left them" read_all "${existing[@]}"
-grep -E 'MemAvailable|^Cached' /proc/meminfo | sed 's/^/[probe] /'
-timed "tar read, second pass" read_all "${existing[@]}"
-timed "tar + zstd -3 (what the cache library runs)" compress -3 "${existing[@]}"
-timed "tar + zstd -1" compress -1 "${existing[@]}"
-timed "tar + zstd --fast=3" compress --fast=3 "${existing[@]}"
-for p in "${existing[@]}"; do
-  timed "tar + zstd -3 of $p" compress -3 "$p"
+drop() {
+  sync
+  sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches' || echo "[probe] could not drop caches"
+  meminfo
+}
+warm() { find "${existing[@]}" -type f -print0 | xargs -0 -P "$1" -n 32 cat > /dev/null; }
+meminfo
+timed "tar read, pages as the build left them" compress "tar only" cat
+meminfo
+for round in 1 2; do
+  timed "warm, round $round: zstdmt (the cache library's program)" compress "zstdmt" zstdmt -q -c
+  timed "warm, round $round: zstd -T4" compress "zstd -T4" zstd -T4 -q -c
 done
+timed "warm: zstd -T3" compress "zstd -T3" zstd -T3 -q -c
+drop
+timed "cold: tar read" compress "tar only" cat
+drop
+timed "cold: 4 readers" warm 4
+drop
+timed "cold: 16 readers" warm 16
+drop
+timed "cold: tar + zstdmt" compress "zstdmt" zstdmt -q -c
+drop
+both() {
+  warm 16 &
+  local reader=$!
+  compress "zstd -T4 beside 16 readers" zstd -T4 -q -c
+  wait "$reader"
+}
+timed "cold: tar + zstd -T4 beside 16 readers" both
