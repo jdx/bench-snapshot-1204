@@ -1,0 +1,75 @@
+name: save-step
+
+# Where the mbx action's save step spends its time. Starts only when a pull
+# request from a save-step/* branch of this repository is given the
+# `save-step` label.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+concurrency:
+  group: save-step-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probe:
+    name: Probe ${{ matrix.subject.name }}
+    if: >-
+      github.event.label.name == 'save-step' &&
+      startsWith(github.head_ref, 'save-step/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        subject:
+          - name: aube
+            repository: aubepkg/aube
+            ref: c95323dfd3082a242faf51b20ac5cf028f137538
+            free_disk: false
+          - name: mise
+            repository: jdx/mise
+            ref: 809489d68c0f7a0c2eca0dd55d3757f6072b072b
+            free_disk: true
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      MBX_ACTION_SAVE_PROBE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.subject.repository }}
+          ref: ${{ matrix.subject.ref }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        if: matrix.subject.free_disk
+        timeout-minutes: 10
+        run: |
+          set -eu
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -B1 --output=avail,target / | tail -1
+      - name: Install the Rust toolchain
+        run: |
+          set -eu
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc -V
+      # No fetch beforehand: the build downloads what it compiles, as in an
+      # ordinary workflow.
+      - uses: jdx/bench-snapshot-1204@536c394d5a802690865c02e0dc638b9c8a5b6171 # probe build of the action
+        with:
+          cache-key: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}
+          restore-keys: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}
+          save-on-pull-request: true
+      - name: Build
+        run: |
+          set -eu
+          mbx --version
+          mbx build --locked
