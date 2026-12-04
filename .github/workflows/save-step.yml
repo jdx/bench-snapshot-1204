@@ -19,7 +19,7 @@ defaults:
 
 jobs:
   probe:
-    name: Probe ${{ matrix.subject.name }}
+    name: Probe ${{ matrix.subject.name }} (${{ matrix.trial }})
     if: >-
       github.event.label.name == 'save-step' &&
       startsWith(github.head_ref, 'save-step/') &&
@@ -32,10 +32,7 @@ jobs:
             repository: aubepkg/aube
             ref: c95323dfd3082a242faf51b20ac5cf028f137538
             free_disk: false
-          - name: mise
-            repository: jdx/mise
-            ref: 809489d68c0f7a0c2eca0dd55d3757f6072b072b
-            free_disk: true
+        trial: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
@@ -63,10 +60,10 @@ jobs:
           rustc -V
       # No fetch beforehand: the build downloads what it compiles, as in an
       # ordinary workflow.
-      - uses: jdx/bench-snapshot-1204@43fbc889fd74ba13a1c5a0550f76dbc52f81c330 # probe build of the action
+      - uses: jdx/bench-snapshot-1204@53e5822b8638daa52fa04011d017542cabc05209 # probe build of the action
         with:
-          cache-key: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}
-          restore-keys: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}
+          cache-key: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}-${{ matrix.trial }}
+          restore-keys: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}-${{ matrix.trial }}
           save-on-pull-request: true
       - name: Build
         run: |
