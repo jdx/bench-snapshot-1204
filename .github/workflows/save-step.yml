@@ -63,7 +63,7 @@ jobs:
           rustc -V
       # No fetch beforehand: the build downloads what it compiles, as in an
       # ordinary workflow.
-      - uses: jdx/bench-snapshot-1204@536c394d5a802690865c02e0dc638b9c8a5b6171 # probe build of the action
+      - uses: jdx/bench-snapshot-1204@43fbc889fd74ba13a1c5a0550f76dbc52f81c330 # probe build of the action
         with:
           cache-key: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}
           restore-keys: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}
