@@ -150,8 +150,8 @@ jobs:
       - name: Require the first entry
         run: |
           set -eu
-          files=$(find target -type f 2>/dev/null | head -n 500 | wc -l)
-          echo "target holds at least $files files before the build"
+          files=$({ find target -type f 2>/dev/null || true; } | wc -l)
+          echo "target holds $files files before the build"
           if [ "$files" -lt 500 ]; then
             echo "::error::$KEY-first was not restored; this trial measures nothing"
             exit 1
@@ -210,8 +210,8 @@ jobs:
           HIT: ${{ steps.released.outputs.cache-hit }}${{ steps.candidate.outputs.cache-hit }}
         run: |
           set -eu
-          files=$(find target -type f 2>/dev/null | head -n 500 | wc -l)
-          echo "cache-hit '$HIT'; target holds at least $files files before the build"
+          files=$({ find target -type f 2>/dev/null || true; } | wc -l)
+          echo "cache-hit '$HIT'; target holds $files files before the build"
           if [ "$HIT" != true ] || [ "$files" -lt 500 ]; then
             echo "::error::$KEY-second was not restored (cache-hit '$HIT'); this trial measures nothing"
             exit 1
