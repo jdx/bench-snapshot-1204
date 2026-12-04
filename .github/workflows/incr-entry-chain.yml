@@ -85,6 +85,15 @@ jobs:
           save-on-pull-request: false
       - name: Stop the restore timer
         run: echo "BENCH_T1=$(date +%s%N)" >> "$GITHUB_ENV"
+      # Both actions carry on after a cache miss, and a cold build is not a
+      # trial. The checkout has no target directory, so one that holds
+      # something was restored; the commit case also needs the state.
+      - name: Require a restored cache
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          test -n "$(ls -A target 2>/dev/null)"
+          if [ "$CASE" = commit ]; then test -n "$(ls -A "$MBX_CACHE_DIR/incremental")"; fi
       - name: Build
         env:
           NAME: ${{ inputs.name }}

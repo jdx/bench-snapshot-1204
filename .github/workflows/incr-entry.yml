@@ -9,7 +9,7 @@ on:
     types: [labeled]
 
 concurrency:
-  group: ${{ github.workflow }}-caller-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-caller-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name }}
   cancel-in-progress: true
 permissions: {}
 jobs:
