@@ -89,14 +89,14 @@ jobs:
           findmnt -no OPTIONS -T "$GITHUB_WORKSPACE"
       - name: Cache (released)
         if: matrix.action == 'released'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-key: ${{ env.KEY }}-first
           restore-keys: ${{ env.KEY }}-first
           save-on-pull-request: true
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@a450472612d8e29b81bec66308bde461149300f5 # claude/smaller-target-entry
+        uses: jdx/mr-boxington-action@ca0ba8428fd356093fea2388c36cd49e9537c096 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-first
           restore-keys: ${{ env.KEY }}-first
@@ -146,14 +146,14 @@ jobs:
       - *toolchain
       - name: Cache (released)
         if: matrix.action == 'released'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-key: ${{ env.KEY }}-update
           restore-keys: ${{ env.KEY }}-first
           save-on-pull-request: true
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@a450472612d8e29b81bec66308bde461149300f5 # claude/smaller-target-entry
+        uses: jdx/mr-boxington-action@ca0ba8428fd356093fea2388c36cd49e9537c096 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-update
           restore-keys: ${{ env.KEY }}-first
@@ -204,14 +204,14 @@ jobs:
       - *toolchain
       - name: Cache (released)
         if: matrix.action == 'released'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-key: ${{ env.KEY }}-aged
           restore-keys: ${{ env.KEY }}-update
           save-on-pull-request: true
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@a450472612d8e29b81bec66308bde461149300f5 # claude/smaller-target-entry
+        uses: jdx/mr-boxington-action@ca0ba8428fd356093fea2388c36cd49e9537c096 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-aged
           restore-keys: ${{ env.KEY }}-update
@@ -276,14 +276,14 @@ jobs:
       # Restore only: save-on-pull-request stays at its default, off.
       - name: Cache (released)
         if: matrix.action == 'released'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           cache-key: ${{ env.KEY }}-aged
           restore-keys: ${{ env.KEY }}-aged
           selective-restore: ${{ matrix.case == 'selective' }}
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@a450472612d8e29b81bec66308bde461149300f5 # claude/smaller-target-entry
+        uses: jdx/mr-boxington-action@ca0ba8428fd356093fea2388c36cd49e9537c096 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-aged
           restore-keys: ${{ env.KEY }}-aged
