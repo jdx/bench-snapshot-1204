@@ -39,6 +39,11 @@ jobs:
       contents: read
     env:
       MBX_ACTION_SAVE_PROBE: "1"
+      # The probe alternates which compressor it times first by round, and the
+      # trial number picks which one opens the first round.
+      MBX_ACTION_SAVE_PROBE_TRIAL: ${{ matrix.trial }}
+      # Time only: no entry is saved, so the run takes no cache space.
+      MBX_ACTION_SAVE_PROBE_ONLY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,7 +65,7 @@ jobs:
           rustc -V
       # No fetch beforehand: the build downloads what it compiles, as in an
       # ordinary workflow.
-      - uses: jdx/bench-snapshot-1204@53e5822b8638daa52fa04011d017542cabc05209 # probe build of the action
+      - uses: jdx/bench-snapshot-1204@fe2e1712338d5eb8c6bee344c5ce3396532cc19e # probe build of the action
         with:
           cache-key: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}-${{ matrix.trial }}
           restore-keys: save-step-${{ github.run_id }}-${{ github.run_attempt }}-probe-${{ matrix.subject.name }}-${{ matrix.trial }}
