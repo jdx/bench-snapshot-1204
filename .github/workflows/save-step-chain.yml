@@ -1,0 +1,235 @@
+name: save-step chain
+
+# One subject's three jobs in a row, for each action and trial:
+#
+#   first   builds the subject's parent commit from nothing and saves.
+#   second  restores that entry, deletes it, builds the next commit and saves
+#           again: the save an ordinary push to the default branch makes.
+#   check   restores the second entry without saving and builds, once at the
+#           same commit and once back at the parent, to count what Cargo
+#           compiles from each action's entry.
+#   cleanup deletes whatever entries the chain left.
+#
+# A job that does not restore the entry it is there to measure fails without
+# printing a result, so an evicted entry or a rerun of part of a run (its
+# keys carry the attempt number) cannot pass a cold build off as a number.
+on:
+  workflow_call:
+    inputs:
+      name:
+        required: true
+        type: string
+      repository:
+        required: true
+        type: string
+      parent:
+        required: true
+        type: string
+      next:
+        required: true
+        type: string
+      free_disk:
+        required: true
+        type: boolean
+      trials:
+        description: JSON list of trial numbers
+        required: true
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TOOLCHAIN: "1.100.1"
+
+jobs:
+  first:
+    name: First ${{ inputs.name }} ${{ matrix.action }} (${{ matrix.trial }})
+    strategy:
+      fail-fast: false
+      matrix:
+        action: [released, candidate]
+        trial: ${{ fromJSON(inputs.trials) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      KEY: save-step-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.name }}-${{ matrix.action }}-${{ matrix.trial }}
+      STAGE: first
+      LABEL: ${{ inputs.name }} ${{ matrix.action }} ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.parent }}
+          persist-credentials: false
+      - &free_disk
+        name: Free the runner's disk
+        if: inputs.free_disk
+        timeout-minutes: 10
+        run: |
+          set -eu
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -B1 --output=avail,target / | tail -1
+      - &toolchain
+        name: Install the Rust toolchain
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$TOOLCHAIN"
+          rustc -V
+          lscpu | grep -E '^CPU\(s\)|Thread\(s\) per core|Model name'
+      - if: matrix.action == 'released'
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          cache-key: ${{ env.KEY }}-first
+          restore-keys: ${{ env.KEY }}-first
+          save-on-pull-request: true
+      - if: matrix.action == 'candidate'
+        uses: jdx/mr-boxington-action@d4d4940f894d6d609caf77b7844e6c10585a56f7 # claude/faster-save
+        with:
+          cache-key: ${{ env.KEY }}-first
+          restore-keys: ${{ env.KEY }}-first
+          save-on-pull-request: true
+      - &build
+        name: Build
+        run: |
+          set -eu
+          mbx --version
+          started=$(date +%s%N)
+          mbx build --locked 2>&1 | tee "$RUNNER_TEMP/build.log"
+          finished=$(date +%s%N)
+          compiling=$(grep -c '^ *Compiling ' "$RUNNER_TEMP/build.log" || true)
+          echo "RESULT stage=$STAGE label=$LABEL compiling=$compiling build_ms=$(((finished - started) / 1000000))"
+
+  second:
+    name: Second ${{ inputs.name }} ${{ matrix.action }} (${{ matrix.trial }})
+    needs: first
+    strategy:
+      fail-fast: false
+      matrix:
+        action: [released, candidate]
+        trial: ${{ fromJSON(inputs.trials) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write # deletes the first entry once it is restored
+    env:
+      KEY: save-step-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.name }}-${{ matrix.action }}-${{ matrix.trial }}
+      STAGE: second
+      LABEL: ${{ inputs.name }} ${{ matrix.action }} ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.next }}
+          persist-credentials: false
+      - *free_disk
+      - *toolchain
+      - if: matrix.action == 'released'
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          cache-key: ${{ env.KEY }}-second
+          restore-keys: ${{ env.KEY }}-first
+          save-on-pull-request: true
+      - if: matrix.action == 'candidate'
+        uses: jdx/mr-boxington-action@d4d4940f894d6d609caf77b7844e6c10585a56f7 # claude/faster-save
+        with:
+          cache-key: ${{ env.KEY }}-second
+          restore-keys: ${{ env.KEY }}-first
+          save-on-pull-request: true
+      # The first entry is restored through a restore key, which the action's
+      # cache-hit output does not report, so look at what it unpacked.
+      - name: Require the first entry
+        run: |
+          set -eu
+          if [ ! -d target/debug/deps ] || [ ! -d "$RUNNER_TEMP/mbx-target-tool" ]; then
+            echo "::error::$KEY-first was not restored; this trial measures nothing"
+            exit 1
+          fi
+      # Every entry of every trial does not fit in the repository's 10 GB.
+      - name: Delete the first entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          for key in "$KEY-first" "$KEY-first-source-times"; do
+            gh cache delete "$key" --repo "$GITHUB_REPOSITORY" || echo "::warning::could not delete $key"
+          done
+      - *build
+
+  check:
+    name: Check ${{ inputs.name }} ${{ matrix.action }} ${{ matrix.case }} (${{ matrix.trial }})
+    needs: second
+    strategy:
+      fail-fast: false
+      matrix:
+        action: [released, candidate]
+        trial: ${{ fromJSON(inputs.trials) }}
+        case: [same, back]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      KEY: save-step-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.name }}-${{ matrix.action }}-${{ matrix.trial }}
+      STAGE: check-${{ matrix.case }}
+      LABEL: ${{ inputs.name }} ${{ matrix.action }} ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ matrix.case == 'same' && inputs.next || inputs.parent }}
+          persist-credentials: false
+      - *free_disk
+      - *toolchain
+      # Restore only: save-on-pull-request stays at its default, off.
+      - id: released
+        if: matrix.action == 'released'
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          cache-key: ${{ env.KEY }}-second
+          restore-keys: ${{ env.KEY }}-second
+      - id: candidate
+        if: matrix.action == 'candidate'
+        uses: jdx/mr-boxington-action@d4d4940f894d6d609caf77b7844e6c10585a56f7 # claude/faster-save
+        with:
+          cache-key: ${{ env.KEY }}-second
+          restore-keys: ${{ env.KEY }}-second
+      - name: Require the second entry
+        env:
+          HIT: ${{ steps.released.outputs.cache-hit }}${{ steps.candidate.outputs.cache-hit }}
+        run: |
+          set -eu
+          if [ "$HIT" != true ] || [ ! -d target/debug/deps ]; then
+            echo "::error::$KEY-second was not restored (cache-hit '$HIT'); this trial measures nothing"
+            exit 1
+          fi
+      - *build
+
+  cleanup:
+    name: Clean up ${{ inputs.name }}
+    needs: [first, second, check]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PREFIX: save-step-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.name }}-
+    steps:
+      - name: Delete this chain's entries
+        run: |
+          set -eu
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "$PREFIX" --limit 100 --json id,key --jq '.[] | "\(.id) \(.key)"' |
+            while read -r id key; do
+              case "$key" in
+                "$PREFIX"*) gh cache delete "$id" --repo "$GITHUB_REPOSITORY" && echo "deleted $key" ;;
+              esac
+            done
