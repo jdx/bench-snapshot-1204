@@ -106,7 +106,7 @@ jobs:
           save-on-pull-request: true
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # CANDIDATE
+        uses: jdx/mr-boxington-action@892a4d77ab5feffd9896a3267468f36622356f55 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-first
           restore-keys: ${{ env.KEY }}-first
@@ -165,7 +165,7 @@ jobs:
           save-on-pull-request: true
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # CANDIDATE
+        uses: jdx/mr-boxington-action@892a4d77ab5feffd9896a3267468f36622356f55 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-second
           restore-keys: ${{ env.KEY }}-first
@@ -231,7 +231,7 @@ jobs:
           restore-keys: ${{ env.KEY }}-second
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # CANDIDATE
+        uses: jdx/mr-boxington-action@892a4d77ab5feffd9896a3267468f36622356f55 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-second
           restore-keys: ${{ env.KEY }}-second
@@ -248,6 +248,8 @@ jobs:
   inventory:
     name: Inventory ${{ inputs.name }} ${{ matrix.action }}
     needs: second
+    # The first trial's entry is the one listed.
+    if: contains(fromJSON(inputs.trials), 1)
     strategy:
       fail-fast: false
       matrix:
@@ -280,7 +282,7 @@ jobs:
           selective-restore: false
       - name: Cache (candidate)
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # CANDIDATE
+        uses: jdx/mr-boxington-action@892a4d77ab5feffd9896a3267468f36622356f55 # claude/smaller-target-entry
         with:
           cache-key: ${{ env.KEY }}-second
           restore-keys: ${{ env.KEY }}-second
