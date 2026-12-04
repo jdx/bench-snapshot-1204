@@ -1,0 +1,52 @@
+name: runner-c-toolchain-probe
+
+# Records what the C toolchain looks like on each hosted runner a job lands
+# on, to see whether runners with the same image version differ.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    name: Probe ${{ matrix.n }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    steps:
+      - name: Probe
+        shell: bash
+        run: |
+          set -u
+          mkdir -p "$RUNNER_TEMP/probe"
+          cd "$RUNNER_TEMP/probe"
+          printf 'int main(void) { return 0; }\n' > x.c
+          printf '#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n#include <sys/stat.h>\n' > h.c
+          {
+            echo "image=${ImageOS:-}/${ImageVersion:-}"
+            echo "cpu=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1)"
+            echo "root=$(findmnt -n -o SOURCE /)"
+            echo "kernel=$(uname -r)"
+            echo "cc_path=$(readlink -f "$(command -v cc)")"
+            echo "cc_version=$(cc --version | head -1)"
+            echo "cc_dumpfullversion=$(cc -dumpfullversion)"
+            echo "cc1_sha=$(sha256sum "$(cc -print-prog-name=cc1)" | cut -d' ' -f1)"
+            echo "as_version=$(as --version | head -1)"
+            echo "packages=$(dpkg-query -W -f='${Package}=${Version} ' gcc cpp libc6-dev linux-libc-dev binutils 2>/dev/null)"
+            echo "gcc_packages=$(dpkg-query -W -f='${Package}=${Version} ' 'gcc-[0-9]*' 'cpp-[0-9]*' 'libgcc-[0-9]*-dev' 2>/dev/null)"
+            echo "preprocessed_sha=$(cc -E h.c | grep -v '^#' | sha256sum | cut -d' ' -f1)"
+            echo "preprocessed_with_lines_sha=$(cc -E h.c | sha256sum | cut -d' ' -f1)"
+            echo "version_h_sha=$(sha256sum /usr/include/linux/version.h | cut -d' ' -f1)"
+            echo "cc1_line_sha=$(cc -### -O2 -c x.c 2>&1 | grep cc1 | sed "s#$PWD#<pwd>#g; s#-dumpdir [^ ]*##" | sha256sum | cut -d' ' -f1)"
+            echo "cc1_line=$(cc -### -O2 -c x.c 2>&1 | grep cc1 | sed "s#$PWD#<pwd>#g")"
+            echo "target_help_sha=$(cc -O2 -Q --help=target | sha256sum | cut -d' ' -f1)"
+            echo "env_cc=${CC:-} env_cflags=${CFLAGS:-}"
+          } | tee probe.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: probe-${{ matrix.n }}
+          path: ${{ runner.temp }}/probe/probe.txt
+          retention-days: 7
