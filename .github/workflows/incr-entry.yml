@@ -1,0 +1,40 @@
+name: incr-entry
+
+# mr-boxington-action before and after saving the incremental state as an
+# entry of its own. Starts only when a pull request from incr-entry/* is
+# given the `incr-entry` label. Subjects run one after another so the cache
+# storage holds one subject's entries at a time.
+on:
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-caller-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+permissions: {}
+jobs:
+  aube:
+    if: >-
+      github.event.label.name == 'incr-entry' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/incr-entry-chain.yml
+    with:
+      name: aube
+      repository: aubepkg/aube
+      parent: 48b859b13cf05663f622e55426ea3902162bd5b7
+      child: 478121b5d9475b9ef710022009d6cebf6bd573a3
+  mise:
+    needs: aube
+    if: ${{ !cancelled() && needs.aube.result != 'skipped' }}
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/incr-entry-chain.yml
+    with:
+      name: mise
+      repository: jdx/mise
+      parent: 809489d68c0f7a0c2eca0dd55d3757f6072b072b
+      child: 603ddb87b8d49e82e0284da29f2daadc251fd9dd

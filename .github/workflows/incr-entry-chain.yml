@@ -1,0 +1,128 @@
+name: incr-entry-chain
+on:
+  workflow_call:
+    inputs:
+      name: {required: true, type: string}
+      repository: {required: true, type: string}
+      parent: {required: true, type: string}
+      child: {required: true, type: string}
+permissions: {}
+defaults:
+  run:
+    shell: bash
+jobs:
+  seed:
+    name: seed ${{ matrix.variant }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.parent }}
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
+      - name: Start the restore timer
+        run: echo "BENCH_T0=$(date +%s%N)" >> "$GITHUB_ENV"
+      - if: matrix.variant == 'before'
+        uses: jdx/mr-boxington-action@5a55824160d3244507c6a42741d4bc15712c1d9b
+        with:
+          version: "2.0.0"
+          cache-generation: incr-${{ github.run_id }}-${{ inputs.name }}-before
+          save-on-pull-request: true
+      - if: matrix.variant == 'after'
+        uses: jdx/mr-boxington-action@b87fb7dad0c9b7c376251791dadbdcc20ae192ba
+        with:
+          version: "2.0.0"
+          cache-generation: incr-${{ github.run_id }}-${{ inputs.name }}-after
+          save-on-pull-request: true
+      - run: mbx build --locked
+  measure:
+    name: ${{ matrix.variant }} ${{ matrix.case }} ${{ matrix.trial }}
+    needs: seed
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3, 4, 5]
+        case: [no-change, commit]
+        variant: [before, after]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ matrix.case == 'commit' && inputs.child || inputs.parent }}
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
+      - name: Start the restore timer
+        run: echo "BENCH_T0=$(date +%s%N)" >> "$GITHUB_ENV"
+      - if: matrix.variant == 'before'
+        uses: jdx/mr-boxington-action@5a55824160d3244507c6a42741d4bc15712c1d9b
+        with:
+          version: "2.0.0"
+          cache-generation: incr-${{ github.run_id }}-${{ inputs.name }}-before
+          save-on-pull-request: false
+      - if: matrix.variant == 'after'
+        uses: jdx/mr-boxington-action@b87fb7dad0c9b7c376251791dadbdcc20ae192ba
+        with:
+          version: "2.0.0"
+          cache-generation: incr-${{ github.run_id }}-${{ inputs.name }}-after
+          save-on-pull-request: false
+      - name: Stop the restore timer
+        run: echo "BENCH_T1=$(date +%s%N)" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          NAME: ${{ inputs.name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cargo fetch --locked
+          start=$(date +%s%N)
+          mbx build --locked 2>&1 | tee "$RUNNER_TEMP/bench/build.log"
+          end=$(date +%s%N)
+          units=$(grep -cE '^[[:space:]]*Compiling ' "$RUNNER_TEMP/bench/build.log" || true)
+          jq -n --arg name "$NAME" --arg variant "${{ matrix.variant }}" \
+            --arg case "${{ matrix.case }}" --argjson trial "${{ matrix.trial }}" \
+            --argjson restore_ms "$(( (BENCH_T1 - BENCH_T0) / 1000000 ))" \
+            --argjson build_ms "$(( (end - start) / 1000000 ))" --argjson units "$units" \
+            --arg cpu "$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1)" \
+            --arg disk "$(findmnt -n -o SOURCE /)" \
+            '{name: $name, variant: $variant, case: $case, trial: $trial, restore_ms: $restore_ms, build_ms: $build_ms, units: $units, cpu: $cpu, disk: $disk}' \
+            | tee "$RUNNER_TEMP/bench/record.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: record-${{ inputs.name }}-${{ matrix.variant }}-${{ matrix.case }}-${{ matrix.trial }}
+          path: ${{ runner.temp }}/bench
+  cleanup:
+    needs: [seed, measure]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Record and delete this subject's entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: incr-${{ github.run_id }}-${{ inputs.name }}-
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[]' \
+            | jq -s --arg key "$KEY" '[.[] | select(.key | contains($key))]' > entries.json
+          jq -r '.[] | [.key, .size_in_bytes] | @tsv' entries.json
+          jq -r '.[].id' entries.json | while read -r id; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+          done
