@@ -1059,10 +1059,15 @@ async function post(): Promise<void> {
       return
     }
     const cargoHome = process.env.CARGO_HOME || path.join(homedir(), '.cargo')
-    const metadata = await withoutMetadataDownloads(cargoHome, () =>
-      capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
-    )
+    core.info('[probe] before cargo metadata')
+    const metadata = await withoutMetadataDownloads(cargoHome, async () => {
+      const out = await capture('cargo', ['metadata', '--format-version', '1'], cargoWorkspace)
+      core.info('[probe] cargo metadata returned')
+      return out
+    })
+    core.info('[probe] metadata downloads removed')
     await pruneCargoTargetCache(targetDirectory, cargoHome, metadata)
+    core.info('[probe] pruned')
     const dehydrated = await dehydrateMbxShimBinaries(targetDirectory)
     if (dehydrated > 0) core.info(`Omitted ${dehydrated} mbx build-script shim binaries`)
     const mbxCache = core.getState(TARGET_MBX_CACHE_STATE)
@@ -1124,6 +1129,11 @@ async function post(): Promise<void> {
             ignoredDirectories: [process.env.CARGO_HOME || path.join(homedir(), '.cargo')]
           })
         : undefined
+    core.info('[probe] entry prepared')
+    if (process.env.MBX_ACTION_SAVE_PROBE === '1') {
+      await exec.exec('bash', [path.join(__dirname, '..', 'probe.sh'), ...paths], {ignoreReturnCode: true})
+    }
+    core.info('[probe] save starts')
     const cacheId = await cache.saveCache(paths, primaryKey)
     core.info(`Saved mbx target cache ${primaryKey} (ID ${cacheId})`)
     // Not when another job's entry took the key: these times are not its times.
