@@ -5,7 +5,9 @@ name: save-step
 #
 # The subjects run one after another, and mise one trial at a time, because
 # the entries of all of them at once are more than the 10 GB this
-# repository's cache holds, and an evicted entry is a trial lost.
+# repository's cache holds, and an evicted entry is a trial lost. That makes
+# a mise trial about 25 minutes of the run, so mise gets two trials where
+# aube gets three; quote its numbers as two trials.
 #
 # Starts only when a pull request from a save-step/* branch of this
 # repository is given the `save-step` label.

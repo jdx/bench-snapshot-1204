@@ -90,7 +90,7 @@ jobs:
           restore-keys: ${{ env.KEY }}-first
           save-on-pull-request: true
       - if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@d4d4940f894d6d609caf77b7844e6c10585a56f7 # claude/faster-save
+        uses: jdx/mr-boxington-action@268b4876e46cc5aa03431767f1eb111636550105 # claude/faster-save
         with:
           cache-key: ${{ env.KEY }}-first
           restore-keys: ${{ env.KEY }}-first
@@ -138,17 +138,21 @@ jobs:
           restore-keys: ${{ env.KEY }}-first
           save-on-pull-request: true
       - if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@d4d4940f894d6d609caf77b7844e6c10585a56f7 # claude/faster-save
+        uses: jdx/mr-boxington-action@268b4876e46cc5aa03431767f1eb111636550105 # claude/faster-save
         with:
           cache-key: ${{ env.KEY }}-second
           restore-keys: ${{ env.KEY }}-first
           save-on-pull-request: true
       # The first entry is restored through a restore key, which the action's
-      # cache-hit output does not report, so look at what it unpacked.
+      # cache-hit output does not report, so count what it unpacked: before a
+      # build a target directory holds files only if an entry put them there.
+      # (Not a named directory inside it: the layout is Cargo's to choose.)
       - name: Require the first entry
         run: |
           set -eu
-          if [ ! -d target/debug/deps ] || [ ! -d "$RUNNER_TEMP/mbx-target-tool" ]; then
+          files=$(find target -type f 2>/dev/null | head -n 500 | wc -l)
+          echo "target holds at least $files files before the build"
+          if [ "$files" -lt 500 ]; then
             echo "::error::$KEY-first was not restored; this trial measures nothing"
             exit 1
           fi
@@ -197,7 +201,7 @@ jobs:
           restore-keys: ${{ env.KEY }}-second
       - id: candidate
         if: matrix.action == 'candidate'
-        uses: jdx/mr-boxington-action@d4d4940f894d6d609caf77b7844e6c10585a56f7 # claude/faster-save
+        uses: jdx/mr-boxington-action@268b4876e46cc5aa03431767f1eb111636550105 # claude/faster-save
         with:
           cache-key: ${{ env.KEY }}-second
           restore-keys: ${{ env.KEY }}-second
@@ -206,7 +210,9 @@ jobs:
           HIT: ${{ steps.released.outputs.cache-hit }}${{ steps.candidate.outputs.cache-hit }}
         run: |
           set -eu
-          if [ "$HIT" != true ] || [ ! -d target/debug/deps ]; then
+          files=$(find target -type f 2>/dev/null | head -n 500 | wc -l)
+          echo "cache-hit '$HIT'; target holds at least $files files before the build"
+          if [ "$HIT" != true ] || [ "$files" -lt 500 ]; then
             echo "::error::$KEY-second was not restored (cache-hit '$HIT'); this trial measures nothing"
             exit 1
           fi
@@ -227,9 +233,18 @@ jobs:
       - name: Delete this chain's entries
         run: |
           set -eu
-          gh cache list --repo "$GITHUB_REPOSITORY" --key "$PREFIX" --limit 100 --json id,key --jq '.[] | "\(.id) \(.key)"' |
-            while read -r id key; do
-              case "$key" in
-                "$PREFIX"*) gh cache delete "$id" --repo "$GITHUB_REPOSITORY" && echo "deleted $key" ;;
-              esac
-            done
+          entries=$(gh cache list --repo "$GITHUB_REPOSITORY" --key "$PREFIX" --limit 100 --json id,key --jq '.[] | "\(.id) \(.key)"')
+          failed=0
+          while read -r id key; do
+            case "$key" in
+              "$PREFIX"*)
+                if gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; then
+                  echo "deleted $key"
+                else
+                  echo "::warning::could not delete $key; it still counts against the cache limit"
+                  failed=1
+                fi
+                ;;
+            esac
+          done <<< "$entries"
+          exit "$failed"
