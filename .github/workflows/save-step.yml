@@ -1,0 +1,184 @@
+name: save-step
+
+# The mbx action's save step, released against candidate, on GitHub-hosted
+# runners. Three jobs in a row for each subject, action and trial:
+#
+#   first   builds the subject's parent commit from nothing and saves.
+#   second  restores that entry, builds the next commit and saves again:
+#           the save an ordinary push to the default branch makes.
+#   check   restores the second entry without saving and builds, once at the
+#           same commit and once back at the parent, to count what Cargo
+#           compiles from each action's entry.
+#
+# Starts only when a pull request from a save-step/* branch of this
+# repository is given the `save-step` label.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+concurrency:
+  group: save-step-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TOOLCHAIN: "1.100.1"
+
+jobs:
+  first:
+    name: First ${{ matrix.subject.name }} ${{ matrix.action }} (${{ matrix.trial }})
+    if: >-
+      github.event.label.name == 'save-step' &&
+      startsWith(github.head_ref, 'save-step/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        subject: &subjects
+          - name: aube
+            repository: aubepkg/aube
+            parent: c95323dfd3082a242faf51b20ac5cf028f137538
+            next: 45c95facfeb4da96d6e3815aeac603751c68d650
+            free_disk: false
+          - name: mise
+            repository: jdx/mise
+            parent: 809489d68c0f7a0c2eca0dd55d3757f6072b072b
+            next: 603ddb87b8d49e82e0284da29f2daadc251fd9dd
+            free_disk: true
+        action: [released, candidate]
+        trial: [1, 2, 3]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      KEY: save-step-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.subject.name }}-${{ matrix.action }}-${{ matrix.trial }}
+      STAGE: first
+      LABEL: ${{ matrix.subject.name }} ${{ matrix.action }} ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.subject.repository }}
+          ref: ${{ matrix.subject.parent }}
+          persist-credentials: false
+      - &free_disk
+        name: Free the runner's disk
+        if: matrix.subject.free_disk
+        timeout-minutes: 10
+        run: |
+          set -eu
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -B1 --output=avail,target / | tail -1
+      - &toolchain
+        name: Install the Rust toolchain
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$TOOLCHAIN"
+          rustc -V
+          lscpu | grep -E '^CPU\(s\)|Thread\(s\) per core|Model name'
+      - if: matrix.action == 'released'
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          cache-key: ${{ env.KEY }}-first
+          restore-keys: ${{ env.KEY }}-first
+          save-on-pull-request: true
+      - if: matrix.action == 'candidate'
+        uses: jdx/mr-boxington-action@3b03fcee9ef659699b70ff74b4cb6d2a7265da35 # claude/faster-save
+        with:
+          cache-key: ${{ env.KEY }}-first
+          restore-keys: ${{ env.KEY }}-first
+          save-on-pull-request: true
+      - &build
+        name: Build
+        run: |
+          set -eu
+          mbx --version
+          started=$(date +%s%N)
+          mbx build --locked 2>&1 | tee "$RUNNER_TEMP/build.log"
+          finished=$(date +%s%N)
+          compiling=$(grep -c '^ *Compiling ' "$RUNNER_TEMP/build.log" || true)
+          echo "RESULT stage=$STAGE label=$LABEL compiling=$compiling build_ms=$(((finished - started) / 1000000))"
+
+  second:
+    name: Second ${{ matrix.subject.name }} ${{ matrix.action }} (${{ matrix.trial }})
+    needs: first
+    strategy:
+      fail-fast: false
+      matrix:
+        subject: *subjects
+        action: [released, candidate]
+        trial: [1, 2, 3]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      KEY: save-step-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.subject.name }}-${{ matrix.action }}-${{ matrix.trial }}
+      STAGE: second
+      LABEL: ${{ matrix.subject.name }} ${{ matrix.action }} ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.subject.repository }}
+          ref: ${{ matrix.subject.next }}
+          persist-credentials: false
+      - *free_disk
+      - *toolchain
+      - if: matrix.action == 'released'
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          cache-key: ${{ env.KEY }}-second
+          restore-keys: ${{ env.KEY }}-first
+          save-on-pull-request: true
+      - if: matrix.action == 'candidate'
+        uses: jdx/mr-boxington-action@3b03fcee9ef659699b70ff74b4cb6d2a7265da35 # claude/faster-save
+        with:
+          cache-key: ${{ env.KEY }}-second
+          restore-keys: ${{ env.KEY }}-first
+          save-on-pull-request: true
+      - *build
+
+  check:
+    name: Check ${{ matrix.subject.name }} ${{ matrix.action }} ${{ matrix.case }} (${{ matrix.trial }})
+    needs: second
+    strategy:
+      fail-fast: false
+      matrix:
+        subject: *subjects
+        action: [released, candidate]
+        trial: [1, 2, 3]
+        case: [same, back]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      KEY: save-step-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.subject.name }}-${{ matrix.action }}-${{ matrix.trial }}
+      STAGE: check-${{ matrix.case }}
+      LABEL: ${{ matrix.subject.name }} ${{ matrix.action }} ${{ matrix.trial }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ matrix.subject.repository }}
+          ref: ${{ matrix.case == 'same' && matrix.subject.next || matrix.subject.parent }}
+          persist-credentials: false
+      - *free_disk
+      - *toolchain
+      # Restore only: save-on-pull-request stays at its default, off.
+      - if: matrix.action == 'released'
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          cache-key: ${{ env.KEY }}-second
+          restore-keys: ${{ env.KEY }}-second
+      - if: matrix.action == 'candidate'
+        uses: jdx/mr-boxington-action@3b03fcee9ef659699b70ff74b4cb6d2a7265da35 # claude/faster-save
+        with:
+          cache-key: ${{ env.KEY }}-second
+          restore-keys: ${{ env.KEY }}-second
+      - *build
