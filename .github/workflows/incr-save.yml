@@ -26,8 +26,7 @@ jobs:
       parent: 48b859b13cf05663f622e55426ea3902162bd5b7
       trial: 1
   aube-2:
-    needs: [aube-1]
-    if: ${{ !cancelled() && needs.aube-1.result != 'skipped' }}
+    needs: aube-1
     permissions:
       contents: read
       actions: write
@@ -38,8 +37,7 @@ jobs:
       parent: 48b859b13cf05663f622e55426ea3902162bd5b7
       trial: 2
   aube-3:
-    needs: [aube-1, aube-2]
-    if: ${{ !cancelled() && needs.aube-1.result != 'skipped' }}
+    needs: aube-2
     permissions:
       contents: read
       actions: write
@@ -50,8 +48,7 @@ jobs:
       parent: 48b859b13cf05663f622e55426ea3902162bd5b7
       trial: 3
   mise-1:
-    needs: [aube-1, aube-3]
-    if: ${{ !cancelled() && needs.aube-1.result != 'skipped' }}
+    needs: aube-3
     permissions:
       contents: read
       actions: write
@@ -62,8 +59,7 @@ jobs:
       parent: 809489d68c0f7a0c2eca0dd55d3757f6072b072b
       trial: 1
   mise-2:
-    needs: [aube-1, mise-1]
-    if: ${{ !cancelled() && needs.aube-1.result != 'skipped' }}
+    needs: mise-1
     permissions:
       contents: read
       actions: write
