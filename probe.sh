@@ -22,7 +22,17 @@ compress() {
   echo "[probe]   $label bytes $(tar -cf - -P "${existing[@]}" 2>/dev/null | "$@" | wc -c)"
 }
 timed "tar read, pages as the build left them" compress "tar only" cat
-for round in 1 2 3; do
-  timed "warm, round $round: zstdmt" compress "zstdmt" zstdmt -q -c
-  timed "warm, round $round: zstd -T4" compress "zstd -T4" zstd -T4 -q -c
+# Which program goes first alternates from round to round, and the first one
+# of all alternates with the job's trial number, so that neither always reads
+# pages the other has just read. Each line says where in its round it ran.
+mt() { timed "warm, round $1, ran $2: zstdmt" compress "zstdmt" zstdmt -q -c; }
+t4() { timed "warm, round $1, ran $2: zstd -T4" compress "zstd -T4" zstd -T4 -q -c; }
+for round in 1 2 3 4; do
+  if [ $(((round + ${MBX_ACTION_SAVE_PROBE_TRIAL:-0}) % 2)) -eq 1 ]; then
+    mt "$round" first
+    t4 "$round" second
+  else
+    t4 "$round" first
+    mt "$round" second
+  fi
 done

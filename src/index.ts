@@ -1133,6 +1133,10 @@ async function post(): Promise<void> {
     if (process.env.MBX_ACTION_SAVE_PROBE === '1') {
       await exec.exec('bash', [path.join(__dirname, '..', 'probe.sh'), ...paths], {ignoreReturnCode: true})
     }
+    if (process.env.MBX_ACTION_SAVE_PROBE_ONLY === '1') {
+      core.info('[probe] not saving: this job only times the probe')
+      return
+    }
     core.info('[probe] save starts')
     const cacheId = await cache.saveCache(paths, primaryKey)
     core.info(`Saved mbx target cache ${primaryKey} (ID ${cacheId})`)
