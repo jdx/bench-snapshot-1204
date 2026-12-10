@@ -16,6 +16,9 @@ name: entry-size aged chain
 #            once restoring the whole entry.
 #   cleanup  deletes whatever entries the chain left.
 #
+# To retry this experiment, choose Re-run all jobs. Re-running only failed
+# jobs skips successful producers, and this attempt uses new cache keys.
+#
 # A job that does not restore the entry it is there to measure fails without
 # printing a result.
 on:
@@ -175,7 +178,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -u
-          for key in "$KEY-$PREVIOUS" "$KEY-$PREVIOUS-source-times"; do
+          for key in "$KEY-$PREVIOUS" "$KEY-$PREVIOUS-source-times" "$KEY-$PREVIOUS-incremental"; do
             gh cache delete "$key" --repo "$GITHUB_REPOSITORY" || echo "::warning::could not delete $key"
           done
       - *build
@@ -227,28 +230,59 @@ jobs:
           set -eu
           python3 - "$GITHUB_WORKSPACE" <<'PY'
           import json, os, sys
-          ws = sys.argv[1]
-          shift = 9 * 86400 * 10**9
-          git = os.path.join(ws, '.git')
-          moved = 0
-          for root, dirs, files in os.walk(ws, topdown=False):
-              if root == git or root.startswith(git + os.sep):
+          from pathlib import Path
+          ws = Path(sys.argv[1]).resolve()
+          cargo = Path(os.environ.get('CARGO_HOME') or Path.home() / '.cargo')
+          runner = Path(os.environ['RUNNER_TEMP'])
+          seconds = 9 * 86400
+          shift = seconds * 10**9
+          moved = set()
+
+          def rewind(path):
+              if '.git' in path.parts:
+                  return
+              st = path.lstat()
+              identity = st.st_dev, st.st_ino
+              if identity in moved:
+                  return
+              os.utime(path, ns=(st.st_atime_ns - shift, st.st_mtime_ns - shift), follow_symlinks=False)
+              moved.add(identity)
+
+          # Cargo's fingerprints also observe restored dependency sources
+          # outside the checkout. Include those and the restored mbx state.
+          for tree in (ws, cargo / 'registry/src', cargo / 'git/checkouts', runner / 'mbx-target-tool'):
+              tree = tree.resolve()
+              if not tree.is_dir():
                   continue
-              for name in files + dirs:
-                  if root == ws and name == '.git':
+              for root, dirs, files in os.walk(tree, topdown=False):
+                  root = Path(root)
+                  if '.git' in root.parts:
                       continue
-                  path = os.path.join(root, name)
-                  st = os.lstat(path)
-                  os.utime(path, ns=(st.st_atime_ns - shift, st.st_mtime_ns - shift), follow_symlinks=False)
-                  moved += 1
-          ledger = os.path.join(ws, 'target', '.mbx-unit-use.json')
+                  for name in files + dirs:
+                      rewind(root / name)
+              rewind(tree)
+
+          # Both pinned actions write JSON tuple records: files hold digest,
+          # size, seconds; directories hold digest, seconds. The post step
+          # can only preserve times matching the tracked paths' actual mtimes.
+          state_count = 0
+          for file in runner.glob('mbx-source-times-*.json'):
+              data = json.loads(file.read_text())
+              for records in (data['files'], data['dirs']):
+                  for record in records.values():
+                      if record[-1] > 0:
+                          record[-1] -= seconds
+              file.write_text(json.dumps(data))
+              state_count += 1
+
+          ledger = ws / 'target/.mbx-unit-use.json'
           units = 0
           if os.path.exists(ledger):
               record = json.load(open(ledger))
               record['units'] = {name: use - shift // 10**6 for name, use in record['units'].items()}
               units = len(record['units'])
               json.dump(record, open(ledger, 'w'))
-          print(f'moved {moved} paths and {units} recorded last uses back nine days')
+          print(f'moved {len(moved)} paths, {state_count} source-time records, and {units} recorded last uses back nine days')
           PY
       - *build
       - *measure

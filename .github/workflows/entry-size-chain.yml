@@ -12,6 +12,9 @@ name: entry-size chain
 #              every file in it with its size, as an artifact.
 #   cleanup    deletes whatever entries the chain left.
 #
+# To retry this experiment, choose Re-run all jobs. Re-running only failed
+# jobs skips successful producers, and this attempt uses new cache keys.
+#
 # The mbx rows build with `mbx build --locked`. The swatinem row is
 # Swatinem/rust-cache with its defaults and `cargo build --locked`, as its
 # README sets it up; its shared key stands in for the job name so that the
@@ -190,7 +193,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -u
-          for key in "$KEY-first" "$KEY-first-source-times"; do
+          for key in "$KEY-first" "$KEY-first-source-times" "$KEY-first-incremental"; do
             gh cache delete "$key" --repo "$GITHUB_REPOSITORY" || echo "::warning::could not delete $key"
           done
       - *build
