@@ -367,7 +367,7 @@ jobs:
       # names. The plan's seed_variants "keep" leaves the dirty-page limits.
       - id: released
         if: matrix.row.action == 'released'
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           # The release build-mbx downloads (RELEASED_VERSION).
           version: "1.32.0"
@@ -386,7 +386,7 @@ jobs:
       # its store rather than the target.
       - id: released_objects
         if: matrix.row.action == 'released-objects'
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           version: "1.32.0"
           github-cache-mode: objects
@@ -686,7 +686,7 @@ jobs:
       # whole step is timed, so it counts installing or staging mbx too.
       - id: released
         if: matrix.row.action == 'released'
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           version: "1.32.0"
           cache-key: ${{ steps.setup.outputs.key }}
@@ -717,7 +717,7 @@ jobs:
           compiler-warm: ${{ steps.setup.outputs.compiler_warm }}
       - id: released_objects
         if: matrix.row.action == 'released-objects'
-        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
           version: "1.32.0"
           github-cache-mode: objects
