@@ -1,0 +1,68 @@
+name: entry-size-aged
+
+# What becomes of the build units a dependency update leaves in the target
+# cache entry, for the released action and the candidate: see
+# entry-size-aged-chain.yml for what the jobs do.
+#
+# The trials run one after another so that their entries fit in the 10 GB this
+# repository's cache holds.
+#
+# Starts only when a pull request from an entry-size/* branch of this
+# repository is given the `entry-size-aged` label.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+concurrency:
+  group: entry-size-aged-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+jobs:
+  aube-1:
+    if: >-
+      github.event.label.name == 'entry-size-aged' &&
+      startsWith(github.head_ref, 'entry-size/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/entry-size-aged-chain.yml
+    with:
+      name: aube
+      repository: aubepkg/aube
+      base: 45c95facfeb4da96d6e3815aeac603751c68d650
+      update: 6a801530d31a5ccd73f17bef3a3136d959002feb
+      free_disk: false
+      trial: "1"
+
+  aube-2:
+    needs: aube-1
+    if: ${{ !cancelled() && needs.aube-1.result != 'skipped' }}
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/entry-size-aged-chain.yml
+    with:
+      name: aube
+      repository: aubepkg/aube
+      base: 45c95facfeb4da96d6e3815aeac603751c68d650
+      update: 6a801530d31a5ccd73f17bef3a3136d959002feb
+      free_disk: false
+      trial: "2"
+
+  aube-3:
+    needs: aube-2
+    if: ${{ !cancelled() && needs.aube-2.result != 'skipped' }}
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/entry-size-aged-chain.yml
+    with:
+      name: aube
+      repository: aubepkg/aube
+      base: 45c95facfeb4da96d6e3815aeac603751c68d650
+      update: 6a801530d31a5ccd73f17bef3a3136d959002feb
+      free_disk: false
+      trial: "3"
