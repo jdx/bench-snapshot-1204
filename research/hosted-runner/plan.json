@@ -2,12 +2,31 @@
   "subject": "hk",
   "repository": "jdx/hk",
   "parent": "27bb615768b85c9ac88e2abf8895219b44462871",
-  "rows": ["cargo", "cargo-target", "kache", "kache-executables", "mbx-released", "mbx-shared",
-           "mbx-action", "mbx-action-changed"],
-  "cases": [
-    {"name": "no-change", "ref": "27bb615768b85c9ac88e2abf8895219b44462871"},
-    {"name": "next-commit", "ref": "fc29ead1456ba7c1f62826c284126410a4014b00"}
+  "toolchain": "1.100.1",
+  "rows": [
+    "cargo",
+    "swatinem",
+    "kache",
+    "kache-executables",
+    "mbx-shared",
+    "mbx-action-changed"
   ],
-  "trials": [1, 2, 3],
+  "cases": [
+    {
+      "name": "no-change",
+      "ref": "27bb615768b85c9ac88e2abf8895219b44462871"
+    },
+    {
+      "name": "next-commit",
+      "ref": "fc29ead1456ba7c1f62826c284126410a4014b00"
+    }
+  ],
+  "trials": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
   "first_build_trials": 3
 }
